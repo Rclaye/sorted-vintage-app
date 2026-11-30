@@ -1,0 +1,4 @@
+# Traffic generator (Ticket 4.2, T088-T091): Locust drives the BFF like browsers; httpx for its
+# client, the same library and pin as the seed job. Locust approved by Richard 2026-11-30 (R12).
+locust==2.47.0
+httpx==0.28.1

@@ -9,6 +9,10 @@ VERIFY_SELLER = "verify-seller"
 # Ticket 3.8 (T075, T058): the sv-dev buyer for verify_sprint3.sh and the double-sell test. It only
 # buys, so it has no Stripe account and no listings.
 VERIFY_BUYER = "verify-buyer"
+# Ticket 4.2 (T090, decided 2026-11-30): the traffic generator's 50 synthetic buyers, from Secret
+# traffic-users (Terraform). Buyers only: each Stripe test account is onboarded by hand, so the
+# generator's selling is done by the demo sellers.
+SYNTHETIC_BUYER_PREFIX = "synthetic-buyer-"
 
 
 @dataclass(frozen=True)
@@ -25,11 +29,11 @@ class Seller:
 
     @property
     def is_demo(self) -> bool:
-        return self.key not in (VERIFY_SELLER, VERIFY_BUYER)
+        return self.key != VERIFY_SELLER and not self.buys_only
 
     @property
     def buys_only(self) -> bool:
-        return self.key == VERIFY_BUYER
+        return self.key == VERIFY_BUYER or self.key.startswith(SYNTHETIC_BUYER_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,25 @@ def with_verify_buyer(users: tuple[Seller, ...], buyer_dir: str) -> tuple[Seller
     return (*users, Seller(VERIFY_BUYER, email, "", password))
 
 
+def with_traffic_buyers(users: tuple[Seller, ...], path: str) -> tuple[Seller, ...]:
+    """Add the synthetic buyers listed in Secret traffic-users (users.json), when it is mounted."""
+    file = Path(path)
+    if not file.is_file():
+        return users
+    have = {u.key for u in users}
+    buyers = tuple(
+        Seller(
+            key=str(b["key"]),
+            email=str(b["email"]),
+            stripe_account_id="",
+            password=str(b["password"]),
+        )
+        for b in json.loads(file.read_text()).get("buyers", [])
+        if str(b["key"]).startswith(SYNTHETIC_BUYER_PREFIX) and str(b["key"]) not in have
+    )
+    return (*users, *buyers)
+
+
 def from_env(env: dict[str, str] | None = None) -> Settings:
     env = dict(os.environ if env is None else env)
     sellers = load_sellers(env.get("SELLERS_FILE", "/etc/seed/sellers/sellers.json"))
@@ -98,8 +121,11 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
         traefik_host=env.get("TRAEFIK_HOST", "traefik.traefik.svc.cluster.local"),
         tls_cert_file=env.get("TLS_CERT_FILE", "/etc/seed/tls/tls.crt"),
         listings_total=int(env.get("LISTINGS_TOTAL", "50")),
-        sellers=with_verify_buyer(
-            with_verify_seller(sellers, env.get("VERIFY_DIR", "/etc/seed/verify")),
-            env.get("BUYER_DIR", "/etc/seed/buyer"),
+        sellers=with_traffic_buyers(
+            with_verify_buyer(
+                with_verify_seller(sellers, env.get("VERIFY_DIR", "/etc/seed/verify")),
+                env.get("BUYER_DIR", "/etc/seed/buyer"),
+            ),
+            env.get("TRAFFIC_USERS_FILE", "/etc/seed/traffic/users.json"),
         ),
     )
