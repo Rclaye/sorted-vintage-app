@@ -17,7 +17,9 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-# Renew the service token this many seconds before Keycloak says it expires.
+# Renew the service token this many seconds before Keycloak says it expires. Timed by the
+# wall clock, as the receiving service checks `exp`: in the lab's VM the wall clock is pulled
+# forward after it lags, and a monotonic deadline then outlives the token (401 token_expired).
 _EARLY = 30
 _TIMEOUT = httpx.Timeout(5.0, connect=2.0)
 
@@ -75,7 +77,7 @@ class ServiceToken:
 
     def get(self) -> str:
         with self._lock:
-            if self._token and time.monotonic() < self._expires - _EARLY:
+            if self._token and time.time() < self._expires - _EARLY:
                 return self._token
             try:
                 response = _send(
@@ -92,11 +94,31 @@ class ServiceToken:
             if not body.get("access_token"):
                 raise UnavailableError("Keycloak answered without an access_token")
             self._token = body["access_token"]
-            self._expires = time.monotonic() + float(body.get("expires_in", 60))
+            self._expires = time.time() + float(body.get("expires_in", 60))
             return self._token
 
     def header(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.get()}"}
+
+    def forget(self) -> None:
+        """Drops the cached token, so the next call fetches a new one."""
+        with self._lock:
+            self._token = ""
+
+
+def _send_as_service(
+    http: httpx.Client, token: ServiceToken, method: str, url: str, **kwargs
+) -> httpx.Response:
+    """_send with Orders' token; a 401 (a token the other side saw as expired) is tried once
+    more with a new token before it counts as a refusal."""
+    try:
+        return _send(http, method, url, headers=token.header(), **kwargs)
+    except RefusedError as exc:
+        if exc.status_code != 401:
+            raise
+        log.warning("service token refused; trying once with a new one", extra={"reason": str(exc)})
+        token.forget()
+        return _send(http, method, url, headers=token.header(), **kwargs)
 
 
 @dataclass(frozen=True)
@@ -139,19 +161,19 @@ class Listings:
 
     def consume(self, reservation_id: uuid.UUID) -> None:
         """Marks the listing sold. RefusedError(409, reservation_released) if it was let go."""
-        _send(
+        _send_as_service(
             self._http,
+            self._token,
             "POST",
             f"{self._base}/reservations/{reservation_id}/consume",
-            headers=self._token.header(),
         )
 
     def release(self, reservation_id: uuid.UUID) -> None:
-        _send(
+        _send_as_service(
             self._http,
+            self._token,
             "POST",
             f"{self._base}/reservations/{reservation_id}/release",
-            headers=self._token.header(),
         )
 
 
@@ -164,8 +186,9 @@ class Payments:
     def create_intent(
         self, order_id: uuid.UUID, amount_cents: int, fee_pct: Decimal, seller_sub: uuid.UUID
     ) -> Intent:
-        response = _send(
+        response = _send_as_service(
             self._http,
+            self._token,
             "POST",
             f"{self._base}/payment-intents",
             json={
@@ -174,15 +197,14 @@ class Payments:
                 "fee_pct": float(fee_pct),
                 "seller_sub": str(seller_sub),
             },
-            headers=self._token.header(),
         )
         body = response.json()
         return Intent(body["payment_intent_id"], body["client_secret"])
 
     def cancel_intent(self, payment_intent_id: str) -> None:
-        _send(
+        _send_as_service(
             self._http,
+            self._token,
             "POST",
             f"{self._base}/payment-intents/{payment_intent_id}/cancel",
-            headers=self._token.header(),
         )

@@ -28,3 +28,21 @@ def test_unknown_paths_do_not_create_new_label_values(client, make_token):
 def test_server_errors_are_counted(client, make_token):
     client.get("/boom", headers=bearer(make_token()))
     assert 'status="500"' in metrics_text(client)
+
+
+def test_a_rejected_request_to_an_included_router_keeps_its_route(client):
+    """FastAPI 0.16x lists an included router as one entry with no path; looking up the route of
+    a request the JWT middleware refused used to raise there (seen with 401 token_expired)."""
+    from fastapi import APIRouter
+
+    router = APIRouter()
+
+    @router.get("/included/{item}")
+    def included(item: str) -> dict:
+        return {"item": item}
+
+    client.app.include_router(router)
+    assert client.get("/included/7").status_code == 401  # no token
+    assert 'route="/included/{item}",status="401"' in metrics_text(client).replace(
+        'method="GET",', ""
+    )

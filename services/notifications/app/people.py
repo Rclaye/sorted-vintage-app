@@ -14,7 +14,9 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-# Renew the service token this many seconds before Keycloak says it expires.
+# Renew the service token this many seconds before Keycloak says it expires. Timed by the
+# wall clock, as the receiving service checks `exp`: in the lab's VM the wall clock is pulled
+# forward after it lags, and a monotonic deadline then outlives the token (401 token_expired).
 _EARLY = 30
 
 
@@ -35,7 +37,7 @@ class ServiceToken:
 
     async def get(self) -> str:
         async with self._lock:
-            if self._token and time.monotonic() < self._expires - _EARLY:
+            if self._token and time.time() < self._expires - _EARLY:
                 return self._token
             try:
                 response = await self._http.post(
@@ -46,8 +48,13 @@ class ServiceToken:
             except (httpx.HTTPError, ValueError) as exc:
                 raise AddressError(f"service token: {type(exc).__name__}") from exc
             self._token = str(body["access_token"])
-            self._expires = time.monotonic() + float(body.get("expires_in", 60))
+            self._expires = time.time() + float(body.get("expires_in", 60))
             return self._token
+
+    async def forget(self) -> None:
+        """Drops the cached token, so the next call fetches a new one."""
+        async with self._lock:
+            self._token = ""
 
 
 class KeycloakUsers:
@@ -59,19 +66,26 @@ class KeycloakUsers:
         self._token = token
 
     async def email_of(self, sub: str) -> str:
-        token = await self._token.get()
-        try:
-            response = await self._http.get(
-                f"{self._admin}/users/{sub}", headers={"Authorization": f"Bearer {token}"}
-            )
-        except httpx.HTTPError as exc:
-            raise AddressError(f"user {sub}: {type(exc).__name__}") from exc
+        response = await self._get_user(sub)
+        if response.status_code == 401:
+            # A token Keycloak saw as expired: once more with a new one.
+            await self._token.forget()
+            response = await self._get_user(sub)
         if response.status_code != 200:
             raise AddressError(f"user {sub}: {response.status_code}")
         email = response.json().get("email")
         if not email:
             raise AddressError(f"user {sub}: no email")
         return str(email)
+
+    async def _get_user(self, sub: str) -> httpx.Response:
+        token = await self._token.get()
+        try:
+            return await self._http.get(
+                f"{self._admin}/users/{sub}", headers={"Authorization": f"Bearer {token}"}
+            )
+        except httpx.HTTPError as exc:
+            raise AddressError(f"user {sub}: {type(exc).__name__}") from exc
 
 
 class ListingTitles:

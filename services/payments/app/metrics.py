@@ -26,15 +26,26 @@ def make_histogram(registry: CollectorRegistry) -> Histogram:
 
 def _route_template(scope: Scope) -> str:
     """The route pattern (/items/{id}), never the raw path, to keep label cardinality bounded."""
-    route = scope.get("route")
-    if route is not None:
-        return route.path
+    path = getattr(scope.get("route"), "path", None)
+    if path is not None:
+        return path
     # Rejected before routing (for example by the JWT middleware): look the route up.
-    app = scope.get("app")
-    for candidate in getattr(app, "routes", []):
+    return _match(getattr(scope.get("app"), "routes", []), scope) or "unmatched"
+
+
+def _match(routes, scope: Scope) -> str | None:
+    for candidate in routes:
+        # FastAPI 0.16x lists an included router as one entry with no path of its own; its
+        # routes, prefix included, come from effective_candidates().
+        inner = getattr(candidate, "effective_candidates", None)
+        if callable(inner):
+            found = _match(inner(), scope)
+            if found:
+                return found
+            continue
         if candidate.matches(scope)[0] == Match.FULL:
-            return candidate.path
-    return "unmatched"
+            return getattr(candidate, "path", None)
+    return None
 
 
 class MetricsMiddleware:
