@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app import inbox_worker
-from app.db import make_engine, payment_event
+from app.db import make_engine, payment_event, payment_intent
 from app.ledger import entries_for
 from app.reconcile import reconcile_payments
 from tests.contract.test_connect import STRIPE, make_api, signed, store_account
@@ -384,6 +384,73 @@ def test_a_success_orders_calls_paid_writes_the_sale(api, engine, orders_api, ch
     }
     assert ledger_of(engine, order_id) == {("platform", "sale", 250), ("seller", "sale", 2250)}
     assert event_row(engine, event_id).applied_at is not None
+
+
+CHECKOUT_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+PROCESS = "payment_intent.succeeded process"
+
+
+def recording_tracer():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter, provider = InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return provider.get_tracer("test"), exporter
+
+
+def test_the_payment_continues_the_checkout_trace(
+    api, engine, stripe_api, orders_api, orders_service, ready_seller
+):
+    """T084, SC-005: Stripe's webhook carries no trace context, so the PaymentIntent keeps the
+    checkout's and the inbox worker continues it; Orders is then called inside that trace."""
+    order_id, pi_id = uuid.uuid4(), f"pi_{uuid.uuid4().hex[:16]}"
+    stripe_api.post("/v1/payment_intents").mock(
+        return_value=httpx.Response(200, json=payment_intent_json(pi_id))
+    )
+    checkout = f"00-{CHECKOUT_TRACE}-00f067aa0ba902b7-01"
+    r = api.post(
+        "/payment-intents",
+        json=order_request(ready_seller[0], order_id, 2500, 10),
+        headers={**orders_service, "traceparent": checkout},
+    )
+    assert r.status_code == 201
+    with engine.connect() as conn:
+        saved = conn.execute(
+            select(payment_intent.c.traceparent).where(payment_intent.c.order_id == order_id)
+        ).scalar_one()
+    assert saved.split("-")[1] == CHECKOUT_TRACE
+
+    said = order_says(orders_api, order_id, "paid")
+    deliver(api, "payment_intent.succeeded", pi_id)
+    tracer, exporter = recording_tracer()
+    assert inbox_worker.run_once(engine, api.app.state.orders, api.app.state.charges, tracer) >= 1
+
+    process = [s for s in exporter.get_finished_spans() if s.name == PROCESS]
+    assert len(process) == 1
+    assert format(process[0].context.trace_id, "032x") == CHECKOUT_TRACE
+    assert process[0].parent is not None and process[0].attributes["order_id"] == str(order_id)
+    assert said.calls.last.request.headers["traceparent"].split("-")[1] == CHECKOUT_TRACE
+
+
+def test_a_payment_without_a_saved_trace_starts_its_own(api, engine, orders_api, charge):
+    """Rows from before 0003_traceparent have none: the work still runs, in a trace of its own."""
+    order_id, pi_id = charge()
+    with engine.begin() as conn:
+        conn.execute(
+            payment_intent.update()
+            .where(payment_intent.c.order_id == order_id)
+            .values(traceparent=None)
+        )
+    order_says(orders_api, order_id, "paid")
+    deliver(api, "payment_intent.succeeded", pi_id)
+    tracer, exporter = recording_tracer()
+    inbox_worker.run_once(engine, api.app.state.orders, api.app.state.charges, tracer)
+
+    process = [s for s in exporter.get_finished_spans() if s.name == PROCESS]
+    assert len(process) == 1 and process[0].parent is None
+    assert ledger_of(engine, order_id) == {("platform", "sale", 250), ("seller", "sale", 2250)}
 
 
 @pytest.mark.parametrize("status", ["refunded", "failed"])
