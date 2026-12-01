@@ -104,3 +104,39 @@ async def test_any_trouble_reading_the_title_gives_none(http, answer):
 async def test_listings_unreachable_gives_none(http):
     respx.get("http://listings/listings/l-1").mock(side_effect=httpx.ConnectError("down"))
     assert await ListingTitles(http, "http://listings").title_of("l-1") is None
+
+
+@respx.mock
+async def test_the_token_is_timed_by_the_wall_clock(users, monkeypatch):
+    """The receiver checks `exp` by the wall clock; in the lab's VM it can jump ahead of the
+    monotonic clock, so the cache must follow the wall clock too."""
+    import app.people
+
+    token = respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(200, json={"access_token": "t", "expires_in": 300})
+    )
+    respx.get(f"{ADMIN}/users/{SUB}").mock(
+        return_value=httpx.Response(200, json={"email": "a@sortedvtg.lan"})
+    )
+    now = 1_000_000.0
+    monkeypatch.setattr(app.people.time, "time", lambda: now)
+    await users.email_of(SUB)
+    now += 280  # the wall clock pulled forward: inside _EARLY of the 300 s lifetime
+    await users.email_of(SUB)
+    assert token.call_count == 2
+
+
+@respx.mock
+async def test_a_refused_token_is_replaced_and_the_read_tried_once_more(users):
+    token = respx.post(TOKEN_URL).mock(
+        side_effect=[
+            httpx.Response(200, json={"access_token": "old", "expires_in": 300}),
+            httpx.Response(200, json={"access_token": "new", "expires_in": 300}),
+        ]
+    )
+    user = respx.get(f"{ADMIN}/users/{SUB}").mock(
+        side_effect=[httpx.Response(401), httpx.Response(200, json={"email": "a@sortedvtg.lan"})]
+    )
+    assert await users.email_of(SUB) == "a@sortedvtg.lan"
+    assert token.call_count == 2
+    assert user.calls[1].request.headers["authorization"] == "Bearer new"

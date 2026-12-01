@@ -34,3 +34,21 @@ def test_email_sends_are_counted_on_metrics(client):
     client.app.state.consumer.on_send("item_sold_seller", "sent")
     body = client.get("/metrics").text
     assert 'notifications_emails_total{result="sent",template="item_sold_seller"} 1.0' in body
+
+
+def test_a_rejected_request_to_an_included_router_keeps_its_route(client):
+    """FastAPI 0.16x lists an included router as one entry with no path; looking up the route of
+    a request the JWT middleware refused used to raise there (seen with 401 token_expired)."""
+    from fastapi import APIRouter
+
+    router = APIRouter()
+
+    @router.get("/included/{item}")
+    def included(item: str) -> dict:
+        return {"item": item}
+
+    client.app.include_router(router)
+    assert client.get("/included/7").status_code == 401  # no token
+    assert 'route="/included/{item}",status="401"' in metrics_text(client).replace(
+        'method="GET",', ""
+    )
