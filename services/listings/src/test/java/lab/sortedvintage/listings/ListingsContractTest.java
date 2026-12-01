@@ -928,6 +928,40 @@ class ListingsContractTest {
             assertThat(profile.path("sold_count").asInt()).isEqualTo(1);
         }
 
+        /** Ticket 4.3 (T125): each change logs once, with its order's order_id for Loki. */
+        @Test
+        void eachChangeIsLoggedOnceWithItsOrderId() {
+            ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory
+                    .getLogger(lab.sortedvintage.listings.reservation.ReservationService.class);
+            ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> seen =
+                    new ch.qos.logback.core.read.ListAppender<>();
+            seen.start();
+            logger.addAppender(seen);
+            try {
+                JsonNode listing = publishWithPhoto(newSeller("Sam"), input(brand()));
+                UUID sold = UUID.randomUUID();
+                String held = reserve(listing, newSeller("Bo").token(), sold).body().path("id").asString();
+                for (int i = 0; i < 2; i++) {
+                    send(HttpMethod.POST, "/reservations/" + held + "/consume", orders, null);
+                }
+                JsonNode other = publishWithPhoto(newSeller("Sam"), input(brand()));
+                UUID given = UUID.randomUUID();
+                String back = reserve(other, newSeller("Cy").token(), given).body().path("id").asString();
+                send(HttpMethod.POST, "/reservations/" + back + "/release", orders, null);
+
+                List<String> lines = seen.list.stream()
+                        .map(e -> e.getMDCPropertyMap().get("order_id") + " " + e.getFormattedMessage().split(":")[0])
+                        .toList();
+                assertThat(lines).containsExactly(
+                        sold + " reservation held for 10 minutes",
+                        sold + " reservation consumed",
+                        given + " reservation held for 10 minutes",
+                        given + " reservation released");
+            } finally {
+                logger.detachAppender(seen);
+            }
+        }
+
         @Test
         void releaseMakesTheListingAvailableAgainAndThenConsumeIsRefused() {
             JsonNode listing = publishWithPhoto(newSeller("Sam"), input(brand()));

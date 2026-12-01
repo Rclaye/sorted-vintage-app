@@ -4,6 +4,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import lab.sortedvintage.listings.web.ApiException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -15,11 +18,18 @@ import org.springframework.transaction.annotation.Transactional;
  * listing ({@code status = 'available'}) in the same transaction as the insert, so two buyers can
  * never both win; the partial unique index on active reservations backs that up. Consume and
  * release are idempotent, because Orders retries them.
+ *
+ * <p>Ticket 4.3 (T125): each change is logged once, carrying its order's {@code order_id} (from the
+ * request's baggage through {@code OrderIdFilter}, or set here for the sweeper), so one purchase is
+ * found in Loki in Listings too. Replays that change nothing are not logged.
  */
 @Service
 public class ReservationService {
 
     static final String HOLD = "10 minutes";
+    static final String ORDER_ID = "order_id"; // the MDC key OrderIdFilter and LabJsonFormatter use
+
+    private static final Logger log = LoggerFactory.getLogger(ReservationService.class);
 
     private final JdbcClient jdbc;
 
@@ -91,7 +101,9 @@ public class ReservationService {
                 .param("order", orderId)
                 .param("listing", listingId)
                 .update();
-        return row("r.id = :id", "id", id, false).orElseThrow().view();
+        Row held = row("r.id = :id", "id", id, false).orElseThrow();
+        logFor(held, "reservation held for {}: listing {} reserved until {}", HOLD, listingId, held.expiresAt());
+        return held.view();
     }
 
     /**
@@ -110,6 +122,7 @@ public class ReservationService {
             default -> {
                 if (r.expired()) {
                     releaseRow(r);
+                    logFor(r, "reservation expired before payment: listing {} back on sale", r.listingId());
                     throw released();
                 }
             }
@@ -119,6 +132,7 @@ public class ReservationService {
                 .param("id", r.listingId()).update();
         jdbc.sql("update seller_profile set sold_count = sold_count + 1 where account_sub = :seller")
                 .param("seller", r.sellerSub()).update();
+        logFor(r, "reservation consumed: listing {} sold", r.listingId());
         return row("r.id = :id", "id", id, false).orElseThrow().view();
     }
 
@@ -128,6 +142,7 @@ public class ReservationService {
         Row r = row("r.id = :id", "id", id, true).orElseThrow(() -> ApiException.notFound("The reservation"));
         if ("active".equals(r.state())) {
             releaseRow(r);
+            logFor(r, "reservation released: listing {} back on sale", r.listingId());
         }
         return row("r.id = :id", "id", id, false).orElseThrow().view();
     }
@@ -140,7 +155,10 @@ public class ReservationService {
                 order by expires_at limit :limit for update skip locked
                 """).param("limit", limit).query(UUID.class).list();
         for (UUID id : ids) {
-            row("r.id = :id", "id", id, false).ifPresent(this::releaseRow);
+            row("r.id = :id", "id", id, false).ifPresent(r -> {
+                releaseRow(r);
+                logFor(r, "reservation expired: listing {} back on sale", r.listingId());
+            });
         }
         return ids.size();
     }
@@ -150,6 +168,21 @@ public class ReservationService {
                 .param("id", r.id()).update();
         jdbc.sql("update listing set status = 'available', updated_at = now() where id = :id and status = 'reserved'")
                 .param("id", r.listingId()).update();
+    }
+
+    /** Logs with the reservation's order_id in the MDC when the request did not put it there. */
+    private static void logFor(Row r, String message, Object... args) {
+        boolean set = MDC.get(ORDER_ID) == null && r.orderId() != null;
+        if (set) {
+            MDC.put(ORDER_ID, r.orderId().toString());
+        }
+        try {
+            log.info(message, args);
+        } finally {
+            if (set) {
+                MDC.remove(ORDER_ID);
+            }
+        }
     }
 
     private static ApiException notAvailable() {
