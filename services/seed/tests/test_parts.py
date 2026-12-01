@@ -160,3 +160,67 @@ def test_without_its_secret_there_is_no_verify_buyer(tmp_path):
         "BUYER_DIR": str(tmp_path / "none"),
     }
     assert from_env(env).sellers == ()
+
+
+def test_synthetic_buyers_come_from_traffic_users_and_only_buy(tmp_path):
+    import json
+
+    from app.config import from_env
+
+    sellers = tmp_path / "sellers.json"
+    sellers.write_text(json.dumps([]))
+    traffic = tmp_path / "users.json"
+    traffic.write_text(
+        json.dumps(
+            {
+                "buyers": [
+                    {
+                        "key": f"synthetic-buyer-{n:02d}",
+                        "email": f"synthetic-buyer-{n:02d}@sortedvtg.lan",
+                        "password": f"p{n}",
+                    }
+                    for n in (1, 2)
+                ]
+                + [{"key": "not-a-buyer", "email": "x@sortedvtg.lan", "password": "x"}],
+                "sellers": [{"key": "demo-seller-1", "password": "ignored here"}],
+            }
+        )
+    )
+    env = {
+        "KEYCLOAK_CLIENT_SECRET": "x",
+        "SELLERS_FILE": str(sellers),
+        "BUYER_DIR": str(tmp_path / "none"),
+        "TRAFFIC_USERS_FILE": str(traffic),
+    }
+    users = from_env(env).sellers
+    assert [u.key for u in users] == ["synthetic-buyer-01", "synthetic-buyer-02"]
+    assert all(u.buys_only and not u.is_demo and u.stripe_account_id == "" for u in users)
+    assert users[1].password == "p2"
+
+
+def test_without_traffic_users_there_are_no_synthetic_buyers(tmp_path):
+    import json
+
+    from app.config import from_env
+
+    sellers = tmp_path / "sellers.json"
+    sellers.write_text(
+        json.dumps(
+            [
+                {
+                    "key": "demo-seller-1",
+                    "email": "d@sortedvtg.lan",
+                    "stripe_account_id": "acct_x",
+                    "password": "p",
+                }
+            ]
+        )
+    )
+    env = {
+        "KEYCLOAK_CLIENT_SECRET": "x",
+        "SELLERS_FILE": str(sellers),
+        "BUYER_DIR": str(tmp_path / "none"),
+        "TRAFFIC_USERS_FILE": str(tmp_path / "none.json"),
+    }
+    (only,) = from_env(env).sellers
+    assert only.key == "demo-seller-1" and only.is_demo
