@@ -51,6 +51,7 @@ def create_app(
             raise RuntimeError("JWKS_URL is not set: the service cannot verify tokens without it.")
         keys = KeycloakKeys(settings.jwks_url)
 
+    tracer_provider = tracer_provider or build_tracer_provider(settings)
     engine = engine or make_engine(settings.database_url)
     connect = connect or StripeConnect(make_client(settings.stripe_secret_key))
     charges = StripeCharges(connect.client)
@@ -83,7 +84,11 @@ def create_app(
             tasks.append(
                 asyncio.create_task(
                     inbox_worker.run_forever(
-                        engine, orders, charges, settings.inbox_interval_seconds
+                        engine,
+                        orders,
+                        charges,
+                        settings.inbox_interval_seconds,
+                        tracer_provider.get_tracer("payments.inbox_worker"),
                     )
                 )
             )
@@ -142,5 +147,5 @@ def create_app(
         public_paths=settings.public_paths,
     )
     app.add_middleware(MetricsMiddleware, histogram=histogram)
-    instrument(app, tracer_provider or build_tracer_provider(settings))
+    instrument(app, tracer_provider)
     return app

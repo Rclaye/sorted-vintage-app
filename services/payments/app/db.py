@@ -66,6 +66,8 @@ payment_intent = Table(
     # What Orders last answered for this order once it was final: paid, failed or refunded.
     Column("order_status", String),
     Column("settled_at", DateTime(timezone=True)),
+    # 0003_traceparent: the checkout's trace context, continued when Stripe reports the payment.
+    Column("traceparent", String),
 )
 
 ledger_entry = Table(

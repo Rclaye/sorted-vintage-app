@@ -22,7 +22,7 @@ from app.db import payment_intent
 from app.errors import ApiError
 from app.ledger import platform_fee
 from app.stripe_api import ProviderRejectedError, ProviderUnavailableError
-from app.telemetry import tag_order
+from app.telemetry import current_traceparent, tag_order
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -51,6 +51,8 @@ def remember(engine: Engine, body: IntentRequest, payment_intent_id: str) -> Non
                 amount_cents=body.amount_cents,
                 fee_pct=body.fee_pct,
                 created_at=datetime.now(UTC),
+                # The checkout's trace, continued by the inbox worker (T084).
+                traceparent=current_traceparent(),
             )
             .on_conflict_do_nothing(index_elements=["order_id"])
         )

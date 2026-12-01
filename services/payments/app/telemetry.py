@@ -21,8 +21,27 @@ from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.config import Settings
+
+_PROPAGATOR = TraceContextTextMapPropagator()
+
+
+def current_traceparent() -> str | None:
+    """The W3C trace context of what is running now, to be saved with a row and continued later
+    (T084): the checkout's trace, saved with its PaymentIntent, so the payment that Stripe reports
+    afterwards (a webhook with no trace context of its own) joins the same trace."""
+    carrier: dict[str, str] = {}
+    _PROPAGATOR.inject(carrier)
+    return carrier.get("traceparent")
+
+
+def context_from(traceparent: str | None) -> context.Context:
+    """The context a saved traceparent describes; an empty one (a new trace) without it."""
+    if not traceparent:
+        return context.Context()
+    return _PROPAGATOR.extract({"traceparent": traceparent}, context=context.Context())
 
 
 def build_tracer_provider(settings: Settings) -> TracerProvider:
