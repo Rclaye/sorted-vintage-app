@@ -1,0 +1,22 @@
+# The AI incident explainer (Ticket 4.8, T126): standard library only, so nothing to install.
+# Run with `python3 -m explainer`; test with `python3 -m unittest` from this folder.
+[project]
+name = "sv-explainer"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "C4", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+# The system prompt is kept exactly as the model reads it (one rule per line).
+"explainer/model.py" = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["explainer", "tests"]
