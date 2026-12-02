@@ -22,6 +22,10 @@ log = logging.getLogger(__name__)
 # forward after it lags, and a monotonic deadline then outlives the token (401 token_expired).
 _EARLY = 30
 _TIMEOUT = httpx.Timeout(5.0, connect=2.0)
+# Payments waits up to 8 s per Stripe try with one retry (about 17 s in all, app/stripe_api.py
+# in Payments). Orders waits longer, so a slow Stripe is a slow checkout, not a failed one that
+# leaves a PaymentIntent behind (sv-dev, 2026-12-02). The BFF waits longer still (30 s).
+PAYMENTS_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
 
 
 class UnavailableError(Exception):
@@ -191,6 +195,7 @@ class Payments:
             self._token,
             "POST",
             f"{self._base}/payment-intents",
+            timeout=PAYMENTS_TIMEOUT,
             json={
                 "order_id": str(order_id),
                 "amount_cents": amount_cents,
@@ -207,4 +212,5 @@ class Payments:
             self._token,
             "POST",
             f"{self._base}/payment-intents/{payment_intent_id}/cancel",
+            timeout=PAYMENTS_TIMEOUT,
         )

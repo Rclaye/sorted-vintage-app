@@ -47,11 +47,18 @@ class OnboardingLink:
     expires_at: str
 
 
-def make_client(secret_key: str, timeout: float = 10.0) -> stripe.StripeClient:
+# Per Stripe try, and how many times a network failure (a timeout included) is tried again.
+# Worst case about STRIPE_TIMEOUT * (STRIPE_RETRIES + 1) plus a short backoff, ~17 s. Orders
+# waits 20 s for Payments, so it never gives up on a PaymentIntent that is still being made.
+STRIPE_TIMEOUT = 8.0
+STRIPE_RETRIES = 1
+
+
+def make_client(secret_key: str, timeout: float = STRIPE_TIMEOUT) -> stripe.StripeClient:
     return stripe.StripeClient(
         secret_key,
         http_client=stripe.HTTPXClient(timeout=timeout, allow_sync_methods=True),
-        max_network_retries=1,
+        max_network_retries=STRIPE_RETRIES,
     )
 
 

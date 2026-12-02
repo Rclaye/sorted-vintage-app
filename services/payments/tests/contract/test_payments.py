@@ -13,6 +13,7 @@ payment reconciliation (T067 to T069).
 
 import json
 import uuid
+from datetime import timedelta
 from urllib.parse import parse_qs
 
 import httpx
@@ -23,7 +24,7 @@ from sqlalchemy import func, select
 from app import inbox_worker
 from app.db import make_engine, payment_event, payment_intent
 from app.ledger import entries_for
-from app.reconcile import reconcile_payments
+from app.reconcile import ABANDON_AFTER, reconcile_payments
 from tests.contract.test_connect import STRIPE, make_api, signed, store_account
 
 testcontainers = pytest.importorskip("testcontainers.postgres")
@@ -583,3 +584,40 @@ def test_the_worker_tells_orders_which_order_it_is_reporting(api, engine, orders
     deliver(api, "payment_intent.succeeded", pi_id)
     work(api, engine)
     assert f"order_id={order_id}" in said.calls.last.request.headers["baggage"]
+
+
+def test_reconciliation_cancels_a_payment_intent_a_given_up_checkout_left_behind(
+    api, engine, stripe_api, orders_api, charge
+):
+    # Orders timed out on Payments and failed the order, but the PaymentIntent was still made
+    # (sv-dev, 2026-12-02): nobody holds its client secret, and Orders never cancels it.
+    order_id, pi_id = charge()
+    said = order_says(orders_api, order_id, "failed")
+    stripe_api.get(f"/v1/payment_intents/{pi_id}").mock(
+        return_value=httpx.Response(200, json=payment_intent_json(pi_id))
+    )
+    cancel = stripe_api.post(f"/v1/payment_intents/{pi_id}/cancel").mock(
+        return_value=httpx.Response(200, json=payment_intent_json(pi_id, status="canceled"))
+    )
+    charges = api.app.state.charges
+
+    assert reconcile_payments(engine, charges, pending_after_seconds=0) == 0  # young: left
+    assert not cancel.called
+
+    with engine.begin() as conn:
+        conn.execute(
+            payment_intent.update()
+            .where(payment_intent.c.payment_intent_id == pi_id)
+            .values(created_at=func.now() - ABANDON_AFTER - timedelta(minutes=1))
+        )
+    assert reconcile_payments(engine, charges, pending_after_seconds=0) == 1
+    assert cancel.call_count == 1
+    key = f"recon:{pi_id}:canceled"
+    assert inbox_count(engine, stripe_event_id=key, source="reconciliation") == 1
+
+    work(api, engine)
+    assert json.loads(said.calls.last.request.content)["outcome"] == "canceled"
+    assert ledger_of(engine, order_id) == set()
+    # Settled: the next pass neither reads nor cancels it again.
+    assert reconcile_payments(engine, charges, pending_after_seconds=0) == 0
+    assert cancel.call_count == 1

@@ -28,6 +28,9 @@ router = APIRouter()
 FINAL = frozenset({"paid", "failed", "refunded"})
 POLL_SECONDS = 2
 LIST_LIMIT = 20
+# POST /orders waits for Listings (5 s) and Payments (20 s, which waits for Stripe), so the BFF
+# waits longer than both; every other call keeps the client's 10 s.
+CHECKOUT_TIMEOUT = 30.0
 
 # The pay page alone may load Stripe.js and its frames (sprints/sprint-3/spikes.md, T073).
 PAY_CSP = (
@@ -135,6 +138,7 @@ async def checkout(listing_id: str, request: Request, session: SignedIn) -> Resp
         token=session.access_token,
         json={"listing_id": str(listing)},
         headers={"Idempotency-Key": key},
+        timeout=CHECKOUT_TIMEOUT,
     )
     order = answer.body if isinstance(answer.body, dict) else {}
     if not answer.ok:
