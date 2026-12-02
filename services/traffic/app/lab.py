@@ -27,6 +27,11 @@ class TrafficError(Exception):
     pass
 
 
+class SignedOutError(TrafficError):
+    """The BFF sent a signed-in step to /login: the session ran out and the person must sign in
+    again. Browsing still works without a session, so nothing else shows it."""
+
+
 def pinned_context(cert_file: str) -> ssl.SSLContext:
     ctx = ssl.create_default_context(cafile=cert_file)
     ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
