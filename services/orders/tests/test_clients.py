@@ -84,3 +84,22 @@ def test_the_token_is_timed_by_the_wall_clock(monkeypatch):
     now += 80  # the wall clock pulled forward: inside _EARLY of the 300 s lifetime
     create(payments)
     assert tokens == ["t1", "t2"]
+
+
+def test_payments_calls_wait_longer_than_payments_waits_for_stripe():
+    # Payments waits up to ~17 s for Stripe (8 s a try, one retry): a 5 s read timeout here
+    # failed checkouts that Payments then finished (sv-dev, 2026-12-02).
+    timeouts: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"])
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"payment_intent_id": "pi_1", "canceled": True})
+        return httpx.Response(201, json=INTENT)
+
+    payments, _ = payments_with(handler)
+    create(payments)
+    payments.cancel_intent("pi_1")
+
+    assert [t["read"] for t in timeouts] == [20.0, 20.0]
+    assert all(t["connect"] == 2.0 for t in timeouts)

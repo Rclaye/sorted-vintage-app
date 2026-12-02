@@ -111,6 +111,16 @@ def test_checkout_starts_an_order_and_shows_the_pay_page(web, fake, buyer, caplo
     assert CLIENT_SECRET_VALUE not in caplog.text
 
 
+def test_checkout_waits_longer_than_orders_waits_for_payments(web, fake, buyer):  # noqa: F811
+    # Orders waits 20 s for Payments, which waits for Stripe; the BFF's usual 10 s would give up
+    # on a checkout that is still being made.
+    orders = fake.post(f"{ORDERS}/orders").mock(
+        return_value=httpx.Response(201, json={**order(), "client_secret": CLIENT_SECRET_VALUE})
+    )
+    buy(web, buyer, str(uuid.uuid4()))
+    assert orders.calls[0].request.extensions["timeout"]["read"] == 30.0
+
+
 def test_a_double_click_reuses_the_same_key(web, fake, buyer):  # noqa: F811
     key = str(uuid.uuid4())
     orders = fake.post(f"{ORDERS}/orders").mock(
