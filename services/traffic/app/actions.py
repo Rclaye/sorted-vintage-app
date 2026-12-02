@@ -7,7 +7,7 @@ from enum import Enum
 import httpx
 
 from app import pages, photos
-from app.lab import Browser, TrafficError
+from app.lab import Browser, Sample, SignedOutError, TrafficError
 
 STRIPE = "https://api.stripe.com/v1"
 SEARCHES = ["levi", "carhartt", "boots", "scarf", "jacket", "shirt", "dress", "jeans", "M", "L"]
@@ -68,6 +68,11 @@ def buy(
         ok=(200, 303),
         data={"csrf_token": b.csrf, "idempotency_key": str(uuid.uuid4())},
     )
+    if r.status_code == 303 and httpx.URL(r.headers.get("location", "")).path == "/login":
+        # Not "sold": the session ran out. Count it as a failure so it shows in the stats.
+        error = SignedOutError("checkout was sent to sign in: the session ran out")
+        b.report(Sample("POST", "/checkout/[id]: signed out", 0.0, 0, error))
+        raise error
     page = pages.pay_page(r.text) if r.status_code == 200 else None
     if page is None:
         return None  # sold or held by someone else: what a real buyer sees too
