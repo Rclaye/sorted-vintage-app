@@ -2,9 +2,9 @@
 
 Service code for **Sorted Vintage**, a peer-to-peer resale marketplace: sign up, list clothes with photos, buy in Stripe test mode, and notify the seller.
 
-Planning, decisions and infrastructure live in [sorted-vintage-infra](https://github.com/Rclaye/sorted-vintage-infra).
+**Status (Gate 1, December 2026):** Project 1 of 6 is done: all five services run in dev, and the first AI feature, an incident explainer, is scored in public. Planning, decisions, measured results and the scorecard live in [sorted-vintage-infra](https://github.com/Rclaye/sorted-vintage-infra) and in the [case study](https://rclaye.github.io/sorted-vintage.html).
 
-## Services (from Sprint 1)
+## Services
 
 | Service | Stack | Purpose |
 | --- | --- | --- |
@@ -13,6 +13,14 @@ Planning, decisions and infrastructure live in [sorted-vintage-infra](https://gi
 | orders | FastAPI | Checkout orchestration |
 | payments | FastAPI | Stripe Connect Express, webhooks, ledger |
 | notifications | FastAPI worker | Email from RabbitMQ events |
+| traffic | Locust | Synthetic shoppers that browse and buy in dev all day |
+| seed | Python job | Demo sellers, listings and synthetic buyers in dev |
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| [`tools/explainer`](tools/explainer) | The AI incident explainer: given an order ID, it reads that order's evidence from Loki and Tempo (read-only), removes secrets, and asks a local model for a short explanation that cites its evidence. Standard library only; its tests prove no planted secret reaches a prompt and that it only reads. [Scorecard](https://github.com/Rclaye/sorted-vintage-infra/blob/main/sprints/sprint-4/evidence.md) |
 
 ## Pipeline
 
