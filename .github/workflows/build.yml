@@ -2,6 +2,9 @@
 # GitOps repo. Pull requests stop after the Trivy scan. On main the image is pushed to GHCR and
 # the sv-deployer GitHub App opens a pull request in the gitops repo that sets the dev tag and
 # merges once its checks pass. Nothing here holds cluster credentials (Constitution I).
+# T122: on main each pushed image is signed by cosign keyless signing (GitHub OIDC, no stored key)
+# and carries its SPDX SBOM as a signed attestation, both by digest. Kyverno checks them at
+# admission against this workflow's identity on main (sprint-4 spikes.md).
 name: build
 
 on:
@@ -57,6 +60,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +140,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
+        id: push
         if: github.event_name == 'push'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -144,6 +149,43 @@ jobs:
           push: true
           tags: ${{ env.IMAGE }}:${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.service }}
+      - name: Install cosign
+        if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - name: SBOM of the pushed image
+        if: github.event_name == 'push'
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Sign the image and attest its SBOM
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          SBOM: ${{ runner.temp }}/sbom.spdx.json
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$REF"
+          cosign attest --yes --type spdxjson --predicate "$SBOM" "$REF"
+      - name: Verify the signature and the SBOM attestation
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          id="${IDENTITY%@*}@refs/heads/main"
+          cosign verify --certificate-identity "$id" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REF" > /dev/null
+          cosign verify-attestation --type spdxjson --certificate-identity "$id" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REF" > /dev/null
+          echo "Signed and attested: $REF"
 
   deploy:
     name: deploy ${{ matrix.service }} to dev
