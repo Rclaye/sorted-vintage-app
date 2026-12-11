@@ -7,7 +7,7 @@ import pytest
 
 from app import actions
 from app.actions import Outcome
-from app.lab import Browser, TrafficError
+from app.lab import Browser, SignedOutError, TrafficError
 
 SITE = "https://dev.sortedvtg.lan:8443"
 ITEM = "11111111-1111-1111-1111-111111111111"
@@ -107,6 +107,23 @@ def test_an_item_someone_else_holds_is_not_an_error():
     with httpx.Client(transport=httpx.MockTransport(FakeStripe())) as s:
         assert actions.buy(b, s, random.Random(1), Outcome.PAID, stripe_reporter(b)) is None
     assert not [x for x in samples if x.error]
+
+
+def test_a_checkout_sent_to_sign_in_is_a_reported_failure_not_a_sold_item():
+    # The BFF answers an expired session with a 303 to /login before the checkout runs.
+    bff = FakeBff(
+        checkout=lambda: httpx.Response(303, headers={"location": "/login?next=/checkout/x"})
+    )
+    samples = []
+    b = browser(bff, samples)
+    with (
+        httpx.Client(transport=httpx.MockTransport(FakeStripe())) as s,
+        pytest.raises(SignedOutError),
+    ):
+        actions.buy(b, s, random.Random(1), Outcome.PAID, stripe_reporter(b))
+    failed = [x for x in samples if x.error]
+    assert [x.name for x in failed] == ["/checkout/[id]: signed out"]
+    assert isinstance(failed[0].error, TrafficError)  # Locust's _run still swallows it
 
 
 def test_a_server_error_is_reported_and_raised():

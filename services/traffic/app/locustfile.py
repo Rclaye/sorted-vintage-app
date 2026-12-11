@@ -19,7 +19,7 @@ import httpx
 from locust import LoadTestShape, User, between, constant, task
 
 from app import actions, shape
-from app.lab import Browser, LabTransport, Sample, TrafficError, pinned_context
+from app.lab import Browser, LabTransport, Sample, SignedOutError, TrafficError, pinned_context
 from app.settings import from_env
 
 SETTINGS = from_env()
@@ -73,8 +73,13 @@ class Buyer(LabUser):
     def on_start(self) -> None:
         super().on_start()
         self.stripe = httpx.Client(timeout=60)
-        person = self.rnd.choice(SETTINGS.buyers)
-        self._run(lambda: self.browser.sign_in(person.key, person.password))
+        self.person = self.rnd.choice(SETTINGS.buyers)
+        self._run(self._sign_in)
+
+    def _sign_in(self) -> None:
+        self.browser.client.cookies.clear()
+        self.browser.csrf = ""
+        self.browser.sign_in(self.person.key, self.person.password)
 
     def on_stop(self) -> None:
         self.stripe.close()
@@ -86,14 +91,22 @@ class Buyer(LabUser):
     @task
     def shop(self) -> None:
         if not self.browser.csrf:
-            return  # the sign-in failed; it is in the stats
+            self._run(self._sign_in)  # the last sign-in failed (it is in the stats): try again
+            return
         if self.rnd.random() >= SETTINGS.buy_chance:
             self._run(lambda: actions.browse(self.browser, self.rnd))
             return
         outcome = actions.pick_outcome(
             self.rnd.random(), SETTINGS.decline_share, SETTINGS.abandon_share
         )
-        self._run(lambda: actions.buy(self.browser, self.stripe, self.rnd, outcome, self._stripe))
+        self._run(lambda: self._buy(outcome))
+
+    def _buy(self, outcome: actions.Outcome) -> None:
+        try:
+            actions.buy(self.browser, self.stripe, self.rnd, outcome, self._stripe)
+        except SignedOutError:
+            # The session ran out (reported as a failure): sign in again so the next buy works.
+            self._sign_in()
 
 
 class Restocker(LabUser):
