@@ -299,7 +299,19 @@ async def run_forever(
             log.exception("consumer could not start; retrying")
         finally:
             await _let_go(connection, running)
+        _stop_if_cancelled()
         await asyncio.sleep(retry_seconds)
+
+
+def _stop_if_cancelled() -> None:
+    """A cancel can be lost inside one attempt: a library that catches CancelledError and raises
+    an ordinary error, or wait_for finishing in the same moment the cancel lands. The loop above
+    would then go on retrying as if nobody had asked it to stop (seen in CI on 2026-12-04: 15 s of
+    retries after the cancel). The task still counts the request (Task.cancelling()), so honour it
+    here, before the next attempt."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError
 
 
 def _dispatcher(consumer: Consumer, tracer, running: set[asyncio.Task]):

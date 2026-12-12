@@ -226,15 +226,69 @@ async def test_a_broken_message_goes_straight_to_the_dead_queue(amqp_url, broker
 
 @bounded
 async def test_a_missing_queue_is_retried_not_fatal(amqp_url):
+    import aio_pika
+
     consumer = Consumer(mailer=Mailer(), users=Users(), store=MemoryStore())
-    task = asyncio.create_task(
-        consumer_module.run_forever(consumer, amqp_url, "no.such.queue", 1, retry_seconds=0.1)
-    )
-    await asyncio.sleep(1.0)
-    assert not task.done()
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await asyncio.wait_for(task, 15)
+    attempts = []
+    real_connect = aio_pika.connect
+
+    async def counted(*args, **kwargs):
+        attempts.append(1)
+        return await real_connect(*args, **kwargs)
+
+    with unittest.mock.patch("aio_pika.connect", counted):
+        task = asyncio.create_task(
+            consumer_module.run_forever(consumer, amqp_url, "no.such.queue", 1, retry_seconds=0.1)
+        )
+
+        async def retried():
+            return len(attempts) >= 3
+
+        await until(retried)
+        assert not task.done()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert task.cancelled()
+
+
+@bounded
+async def test_a_cancel_lost_inside_an_attempt_still_stops_the_consumer():
+    """The CI flake of 2026-12-04: a cancel that lands while connecting can come back as an
+    ordinary error. Here the first connect swallows it that way; later ones honour a cancel, so
+    a consumer that misses the first one can still be stopped, and this test fails instead of
+    hanging."""
+    consumer = Consumer(mailer=Mailer(), users=Users(), store=MemoryStore())
+    attempts = []
+
+    async def swallows_the_first_cancel(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) > 1:
+            await asyncio.sleep(3600)
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise ConnectionError("connect interrupted") from None
+
+    with unittest.mock.patch("aio_pika.connect", swallows_the_first_cancel):
+        task = asyncio.create_task(
+            consumer_module.run_forever(consumer, "amqp://unused/", "q", 1, retry_seconds=0.1)
+        )
+
+        async def connecting():
+            return len(attempts) >= 1
+
+        await until(connecting)
+        task.cancel()
+        await asyncio.wait({task}, timeout=5)
+        stopped = task.done()
+        if not stopped:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+    assert stopped, "the consumer went on retrying after it was cancelled"
+    assert task.cancelled()
+    assert len(attempts) == 1
 
 
 @bounded
