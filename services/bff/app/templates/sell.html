@@ -8,7 +8,7 @@
 <p class="payouts">Payouts:
   {% if payout_status == 'ready' %}<strong>ready</strong>
   {% elif payout_status == 'unknown' %}can't be checked right now
-  {% else %}not set up yet. <a href="/sell/onboarding">Set up payouts with Stripe</a> (about 5 minutes; needed before publishing){% endif %}
+  {% else %}not set up yet. <a href="/sell/onboarding?start=1">Set up payouts with Stripe</a> (about 5 minutes; needed before publishing){% endif %}
 </p>
 <form method="post" action="/sell/listings" class="draft">
   <input type="hidden" name="csrf_token" value="{{ session.csrf }}">

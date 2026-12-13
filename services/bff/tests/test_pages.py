@@ -171,7 +171,8 @@ def test_sell_shows_drafts_and_payout_status(web, fake, make_token):
         return_value=httpx.Response(200, json={"payout_status": "pending"})
     )
     page = web.get("/sell").text
-    assert "My draft" in page and "Set up payouts with Stripe" in page
+    assert "My draft" in page
+    assert '<a href="/sell/onboarding?start=1">Set up payouts with Stripe' in page
 
 
 def test_creating_a_draft_needs_the_csrf_token(web, fake, make_token):
@@ -250,8 +251,51 @@ def test_onboarding_sends_a_seller_who_is_not_ready_to_stripe(web, fake, make_to
     fake.post(f"{PAYMENTS}/connected-accounts/me/onboarding-link").mock(
         return_value=httpx.Response(200, json={"url": STRIPE_LINK, "expires_at": "x"})
     )
+    fake.get(f"{PAYMENTS}/connected-accounts/{SUB}/payout-status").mock(
+        return_value=httpx.Response(200, json={"payout_status": "none"})
+    )
+    for path in ("/sell/onboarding?start=1", "/sell/onboarding?next=/items/x", "/sell/onboarding"):
+        response = web.get(path)
+        assert response.status_code == 303 and response.headers["location"] == STRIPE_LINK
+
+
+def test_starting_or_an_expired_link_goes_to_stripe_while_pending(web, fake, make_token):
+    signed_in(web, fake, make_token)
+    fake.get(f"{PAYMENTS}/connected-accounts/{SUB}/payout-status").mock(
+        return_value=httpx.Response(200, json={"payout_status": "pending"})
+    )
+    fake.post(f"{PAYMENTS}/connected-accounts/me/onboarding-link").mock(
+        return_value=httpx.Response(200, json={"url": STRIPE_LINK, "expires_at": "x"})
+    )
+    for query in ("start=1", "refresh=1", "next=/items/x"):
+        path = f"/sell/onboarding?{query}"
+        assert web.get(path).headers["location"] == STRIPE_LINK
+
+
+def test_coming_back_while_stripe_verifies_waits_instead_of_looping(web, fake, make_token):
+    signed_in(web, fake, make_token)
+    fake.get(f"{PAYMENTS}/connected-accounts/{SUB}/payout-status").mock(
+        return_value=httpx.Response(200, json={"payout_status": "pending"})
+    )
+    link = fake.post(f"{PAYMENTS}/connected-accounts/me/onboarding-link").mock(
+        return_value=httpx.Response(200, json={"url": STRIPE_LINK, "expires_at": "x"})
+    )
     response = web.get("/sell/onboarding")
-    assert response.status_code == 303 and response.headers["location"] == STRIPE_LINK
+    assert response.status_code == 200
+    assert "Stripe is checking your details" in response.text
+    assert 'href="/sell/onboarding">Check again' in response.text
+    assert 'href="/sell/onboarding?start=1">Continue with Stripe' in response.text
+    assert not link.called
+
+
+def test_coming_back_when_payments_is_down_says_so(web, fake, make_token):
+    signed_in(web, fake, make_token)
+    fake.get(f"{PAYMENTS}/connected-accounts/{SUB}/payout-status").mock(
+        return_value=httpx.Response(503, json={"error": "unavailable", "message": "x"})
+    )
+    response = web.get("/sell/onboarding")
+    assert response.status_code == 503
+    assert "Something is down" in response.text
 
 
 def test_coming_back_ready_from_stripe_returns_to_the_listing(web, fake, make_token):
