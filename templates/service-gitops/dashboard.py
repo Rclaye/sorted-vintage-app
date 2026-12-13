@@ -34,9 +34,9 @@ def main() -> None:
         if len(sys.argv) > 1
         else HERE.parents[2] / "sorted-vintage-gitops"
     )
-    text = (
-        json.dumps(load_red(gitops).http_dashboard(NAME, NAME, ABOUT), indent=2) + "\n"
-    )
+    # No newline inside the raw block: Copier keeps the template's own final newline
+    # (keep_trailing_newline), so one there too rendered two, which end-of-file-fixer rejects.
+    text = json.dumps(load_red(gitops).http_dashboard(NAME, NAME, ABOUT), indent=2)
     if "{% endraw %}" in text:
         raise SystemExit(
             "the dashboard JSON contains {% endraw %}; it cannot be wrapped"
