@@ -1,0 +1,39 @@
+# Copier template for a service's folder in sorted-vintage-gitops (T092, SC-009): base/, the dev and
+# prod overlays, and the service's RED dashboard. Answer as for templates/service-fastapi; to reuse
+# those answers, from the gitops checkout beside the app checkout (relative paths: Copier records them):
+#   copier copy --data-file ../sorted-vintage-app/services/<name>/.copier-answers.yml ../sorted-vintage-app/templates/service-gitops services/<name>
+# Both overlays start at 0 replicas with tag "unset": the build workflow's first dev deploy sets the
+# tag and raises dev to 1, and prod stays at 0 until promoted (infra docs/runbooks/promote-and-roll-back.md).
+_subdirectory: template
+_templates_suffix: .jinja
+_min_copier_version: "9.0.0"
+_answers_file: .copier-answers.yml
+
+service_name:
+  type: str
+  help: Service name, lower-case with dashes. The image is ghcr.io/rclaye/sv-<name>.
+  validator: >-
+    {% if not (service_name | regex_search('^[a-z][a-z0-9-]{1,30}$')) %}
+    Use lower-case letters, digits and dashes, starting with a letter.
+    {% endif %}
+
+service_description:
+  type: str
+  help: One line describing what the service does.
+  default: "Sorted Vintage {{ service_name }} service"
+
+token_check:
+  type: str
+  help: audience (resource services) or azp (a BFF), as in templates/service-fastapi.
+  choices: [audience, azp]
+  default: audience
+
+uses_database:
+  type: bool
+  help: Does the service have a Postgres database? Its Secret pg-<name>-app comes from Terraform.
+  default: true
+
+uses_queue:
+  type: bool
+  help: Does the service use RabbitMQ?
+  default: false

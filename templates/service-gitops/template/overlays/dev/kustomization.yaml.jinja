@@ -7,8 +7,9 @@ resources:
 images:
   - name: ghcr.io/rclaye/sv-{{ service_name }}
     newTag: unset
+# Replicas: 0 until the build workflow's first dev deploy raises it to 1 (set-image-tag.py --first-replicas).
 replicas:
-  - { name: {{ service_name }}, count: 1 }
+  - { name: {{ service_name }}, count: 0 }
 patches:
   - target: { kind: Deployment, name: {{ service_name }} }
     patch: |-
@@ -28,3 +29,15 @@ patches:
           name: DATABASE_URL
           value: "postgresql://$(DB_USER):$(DB_PASSWORD)@pg-rw.sv-dev.svc:5432/{{ service_name }}"
 {%- endif %}
+# The service's RED dashboard (T092): Grafana's sidecar loads ConfigMaps labelled grafana_dashboard=1
+# from every namespace. Only in dev: the dashboard has its own dev/prod picker, and a second copy
+# from prod would give Grafana two dashboards with one uid.
+generatorOptions:
+  disableNameSuffixHash: true
+configMapGenerator:
+  - name: {{ service_name }}-red-dashboard
+    files:
+      - red-dashboard.json
+    options:
+      labels:
+        grafana_dashboard: "1"
