@@ -1,7 +1,0 @@
-# Changes here will be overwritten by Copier
-_src_path: templates/service-fastapi
-service_description: Throwaway service for SC-009 (T093)
-service_name: hello
-token_check: audience
-uses_database: false
-uses_queue: false
