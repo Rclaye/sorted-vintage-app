@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Payouts · Sorted Vintage{% endblock %}
+{% block content %}
+<h1>Stripe is checking your details</h1>
+<p>Payouts aren't ready yet. If you finished Stripe's form, Stripe is checking what you sent, which usually takes under a minute. You can publish as soon as it's done.</p>
+<p>If you left Stripe's form before the end, continue where you stopped.</p>
+<p>
+  <a class="button primary" href="/sell/onboarding">Check again</a>
+  <a class="button" href="/sell/onboarding?start=1">Continue with Stripe</a>
+  <a class="button" href="/sell">Back to selling</a>
+</p>
+{% endblock %}

@@ -265,16 +265,27 @@ async def delete_listing(listing_id: str, request: Request, session: SignedIn) -
 @router.get("/sell/onboarding")
 async def onboarding(request: Request, session: SignedIn) -> Response:
     """Sends the seller to Stripe's hosted onboarding, and is where Stripe sends them back
-    (return_url and refresh_url): when payouts are ready, on to where they were going."""
+    (return_url, no query; refresh_url, ?refresh=1): when payouts are ready, on to where they
+    were going.
+
+    Coming back without payouts ready usually means Stripe is still checking what the seller
+    sent (identity, bank account), with nothing left for them to fill in. Sending them straight
+    back to Stripe then loops between the two (found in SC-001, 2026-12-13), so the return shows
+    a waiting page instead. The site's own links carry ?start=1 and always go on to Stripe."""
     svc = services(request)
     status = await svc.call(
         "GET",
         f"{svc.payments}/connected-accounts/{session.sub}/payout-status",
         token=session.access_token,
     )
-    if status.ok and status.body.get("payout_status") == "ready":
+    payout_status = status.body.get("payout_status") if status.ok else "unknown"
+    if payout_status == "ready":
         wanted = request.query_params.get("next")
         return back(safe_next(wanted) if wanted else "/sell", payouts="ready")
+    params = request.query_params
+    returning = not any(k in params for k in ("start", "refresh", "next"))
+    if returning and payout_status == "pending":
+        return await render(request, "onboarding_wait.html")
     link = await svc.call(
         "POST", f"{svc.payments}/connected-accounts/me/onboarding-link", token=session.access_token
     )
