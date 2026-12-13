@@ -7,8 +7,9 @@ resources:
 images:
   - name: ghcr.io/rclaye/sv-{{ service_name }}
     newTag: unset
+# Replicas: 0 until the first promotion; nothing runs in prod before then.
 replicas:
-  - { name: {{ service_name }}, count: 2 }
+  - { name: {{ service_name }}, count: 0 }
 patches:
   - target: { kind: Deployment, name: {{ service_name }} }
     patch: |-

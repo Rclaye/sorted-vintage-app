@@ -105,6 +105,31 @@ jobs:
       - name: Test (Gradle)
         if: steps.kind.outputs.java == 'true'
         run: ./gradlew --no-daemon build jacocoTestReport
+      # T092: a service generated from the template has no SonarQube Cloud project yet, and CI
+      # analysis can't create one, so make it here: public, main branch "main", like the others.
+      # Needs the token's owner to hold "Create Projects" in the organization.
+      - name: Make sure the SonarQube Cloud project exists
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          set -euo pipefail
+          prop() { sed -n "s/^$1=//p" sonar-project.properties | head -1; }
+          org="$(prop sonar.organization)"; key="$(prop sonar.projectKey)"; name="$(prop sonar.projectName)"
+          api=https://sonarcloud.io/api
+          auth="Authorization: Bearer $SONAR_TOKEN"
+          code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" "$api/components/show?component=$key")"
+          case "$code" in
+            200) echo "SonarQube Cloud project $key exists." ;;
+            404)
+              curl -fsS -H "$auth" -X POST "$api/projects/create" \
+                --data-urlencode "organization=$org" --data-urlencode "project=$key" \
+                --data-urlencode "name=${name:-$key}" --data-urlencode "visibility=public" >/dev/null
+              curl -fsS -H "$auth" -X POST "$api/project_branches/rename" \
+                --data-urlencode "project=$key" --data-urlencode "name=main" >/dev/null
+              echo "Created SonarQube Cloud project $key in $org." ;;
+            *) echo "::error::SonarQube Cloud answered $code for $key"; exit 1 ;;
+          esac
       - name: SonarQube Cloud scan
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0

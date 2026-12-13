@@ -7,4 +7,3 @@ __pycache__
 .coverage
 coverage.xml
 tests
-deploy

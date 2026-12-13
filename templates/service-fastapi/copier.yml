@@ -1,5 +1,7 @@
 # Copier template for a Sorted Vintage FastAPI service (T027, FR-026).
 # Generate with:  copier copy templates/service-fastapi services/<name>
+# Its Kubernetes manifests and RED dashboard come from templates/service-gitops, generated into
+# sorted-vintage-gitops/services/<name> (T092): one pull request to each repo.
 _subdirectory: template
 _templates_suffix: .jinja
 _min_copier_version: "9.0.0"
