@@ -8,8 +8,9 @@
 name: build
 
 on:
+  # Every pull request runs this workflow, so "build result" always reports and can be a
+  # required check; with no service changed, "changed services" finds none and nothing builds.
   pull_request:
-    paths: ["services/**", ".github/workflows/build.yml"]
   push:
     branches: [main]
     paths: ["services/**", ".github/workflows/build.yml"]
@@ -211,6 +212,23 @@ jobs:
           cosign verify-attestation --type spdxjson --certificate-identity "$id" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REF" > /dev/null
           echo "Signed and attested: $REF"
+
+  # The one check main's ruleset requires from this workflow. The build jobs exist only for the
+  # services a change touches, so they can't be required by name; this always runs and fails
+  # if finding the services failed or any service's tests, image build or Trivy scan failed.
+  result:
+    name: build result
+    needs: [changed, build]
+    if: always()
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - env:
+          CHANGED: ${{ needs.changed.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "changed services: $CHANGED, build: $BUILD"
+          [ "$CHANGED" = success ] || exit 1
+          [ "$BUILD" = success ] || [ "$BUILD" = skipped ]
 
   deploy:
     name: deploy ${{ matrix.service }} to dev
