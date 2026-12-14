@@ -65,14 +65,32 @@ def get_payout_status(account_sub: uuid.UUID, request: Request) -> dict:
         and caller_sub(request) != account_sub
     ):
         raise ApiError(403, "forbidden", "Only the seller or Listings can read this status.")
-    row = accounts.find(request.app.state.engine, account_sub)
+    engine = request.app.state.engine
+    row = accounts.find(engine, account_sub)
     if row is None:
         return {"payout_status": "none"}
-    return {
-        "payout_status": accounts.payout_status(
-            row.card_payments_status, row.stripe_transfers_status
+    status = accounts.payout_status(row.card_payments_status, row.stripe_transfers_status)
+    if status != "ready" and request.state.claims.get("azp") not in SERVICE_READERS:
+        status = _ask_stripe(engine, request.app.state.connect, row.stripe_account_id, status)
+    return {"payout_status": status}
+
+
+def _ask_stripe(engine, connect, stripe_account_id: str, stored: str) -> str:
+    """The seller asking about their own account that isn't ready yet reads it from Stripe.
+
+    Events alone can leave it behind: the last one may arrive while Stripe still reports the
+    account restricted, and the reconciliation only comes every 5 minutes (SC-001's clean run,
+    2026-12-14, waited 64 s for it). If Stripe can't be asked, the stored status stands."""
+    try:
+        caps = connect.capabilities(stripe_account_id)
+    except (ProviderUnavailableError, ProviderRejectedError) as exc:
+        log.warning(
+            "Stripe not asked for a payout status; the stored one is returned",
+            extra={"stripe_account": stripe_account_id, "reason": str(exc)},
         )
-    }
+        return stored
+    accounts.apply_capabilities(engine, stripe_account_id, caps)
+    return accounts.payout_status(caps.card_payments, caps.stripe_transfers)
 
 
 class AccountLink(BaseModel):
