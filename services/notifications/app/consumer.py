@@ -33,6 +33,20 @@ log = logging.getLogger(__name__)
 
 _PROPAGATOR = TraceContextTextMapPropagator()
 
+
+class Outcome(str):
+    """ack, requeue or reject, carrying how many times the worst failing send has failed so far.
+    RabbitMQ 4.3 does not raise x-delivery-count when a message is nacked with requeue (seen live
+    on 2026-12-14: five retries 2 s apart), so the backoff counts the attempts stored per email."""
+
+    attempts: int
+
+    def __new__(cls, value: str, attempts: int = 0):
+        outcome = super().__new__(cls, value)
+        outcome.attempts = attempts
+        return outcome
+
+
 # Seconds allowed to reach RabbitMQ, and to let go of it at shutdown, before giving up: a broker
 # that accepts a socket but never answers must not hold the service (or a test) forever.
 CONNECT_TIMEOUT = 15.0
@@ -200,7 +214,7 @@ class Consumer:
                 },
             )
             return "reject"
-        return "requeue"
+        return Outcome("requeue", attempts=worst)
 
     async def _title(self, listing_id: uuid.UUID) -> str | None:
         if self.titles is None:
@@ -216,10 +230,12 @@ def _delivery_count(headers: dict | None) -> int:
         return 0
 
 
-def backoff_seconds(headers: dict | None) -> float:
+def backoff_seconds(headers: dict | None, attempts: int = 0) -> float:
     """How long to hold a message before requeueing it: 2, 4, 8, 16 s, so the five attempts
-    span about half a minute instead of a few milliseconds."""
-    return float(min(2 ** (_delivery_count(headers) + 1), 30))
+    span about half a minute instead of a few seconds. Counted from the failed attempts stored
+    for its emails, or from x-delivery-count when that is higher (a redelivery after a crash)."""
+    step = max(_delivery_count(headers) + 1, attempts, 1)
+    return float(min(2**step, 30))
 
 
 async def process(consumer: Consumer, message, tracer: trace.Tracer | None = None) -> str:
@@ -256,7 +272,7 @@ async def process(consumer: Consumer, message, tracer: trace.Tracer | None = Non
     elif outcome == "reject":
         await message.reject(requeue=False)
     else:
-        await asyncio.sleep(backoff_seconds(headers))
+        await asyncio.sleep(backoff_seconds(headers, getattr(outcome, "attempts", 0)))
         await message.nack(requeue=True)
     return outcome
 

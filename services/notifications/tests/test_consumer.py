@@ -165,6 +165,29 @@ def test_backoff_grows_and_is_capped(headers, seconds):
     assert backoff_seconds(headers) == seconds
 
 
+@pytest.mark.parametrize(("attempts", "seconds"), [(1, 2), (2, 4), (3, 8), (4, 16), (9, 30)])
+def test_backoff_grows_with_the_stored_attempts_when_the_header_does_not(attempts, seconds):
+    # RabbitMQ 4.3 leaves x-delivery-count unset on a nack with requeue (seen live 2026-12-14).
+    assert backoff_seconds({}, attempts) == seconds
+
+
+async def test_a_failed_send_reports_its_attempts_and_waits_longer_each_time(monkeypatch):
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("app.consumer.asyncio.sleep", sleep)
+    consumer = Consumer(mailer=Mailer(fail_for={"item_sold_seller"}), users=Users())
+    _, body = message()
+    outcomes = []
+    for _ in range(5):
+        m = FakeMessage(body, "order.paid", {})
+        outcomes.append(await process(consumer, m))
+    assert outcomes == ["requeue"] * 4 + ["reject"]
+    assert waits == [2, 4, 8, 16]
+
+
 class FakeMessage:
     def __init__(self, body, routing_key, headers):
         self.body, self.routing_key, self.headers = body, routing_key, headers
@@ -182,7 +205,7 @@ class FakeMessage:
 
 
 async def test_process_settles_each_outcome(monkeypatch):
-    monkeypatch.setattr("app.consumer.backoff_seconds", lambda headers: 0)
+    monkeypatch.setattr("app.consumer.backoff_seconds", lambda headers, attempts=0: 0)
     consumer = Consumer(mailer=Mailer(fail_for={"item_sold_seller"}), users=Users())
     _, body = message()
 
@@ -201,7 +224,7 @@ async def test_process_settles_each_outcome(monkeypatch):
 
 
 async def test_process_requeues_when_handling_itself_fails(monkeypatch):
-    monkeypatch.setattr("app.consumer.backoff_seconds", lambda headers: 0)
+    monkeypatch.setattr("app.consumer.backoff_seconds", lambda headers, attempts=0: 0)
 
     class BrokenStore(MemoryStore):
         async def claim(self, *args):

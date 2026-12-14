@@ -182,7 +182,7 @@ async def test_order_paid_sends_two_emails_once_under_the_publishers_trace(amqp_
 
 @bounded
 async def test_a_message_that_fails_five_times_is_dead_lettered(amqp_url, broker, monkeypatch):
-    monkeypatch.setattr(consumer_module, "backoff_seconds", lambda headers: 0)
+    monkeypatch.setattr(consumer_module, "backoff_seconds", lambda headers, attempts=0: 0)
     store = MemoryStore()
     consumer = Consumer(mailer=Mailer(fail=True), users=Users(), store=store)
     body = envelope("order.refunded", "refunded")
