@@ -311,6 +311,52 @@ def test_coming_back_ready_from_stripe_returns_to_the_listing(web, fake, make_to
     )
 
 
+def test_after_stripe_the_seller_lands_back_on_the_item_they_were_publishing(web, fake, make_token):
+    signed_in(web, fake, make_token)
+    lid = listing()["id"]
+    status = fake.get(f"{PAYMENTS}/connected-accounts/{SUB}/payout-status").mock(
+        return_value=httpx.Response(200, json={"payout_status": "pending"})
+    )
+    fake.post(f"{PAYMENTS}/connected-accounts/me/onboarding-link").mock(
+        return_value=httpx.Response(200, json={"url": STRIPE_LINK, "expires_at": "x"})
+    )
+    out = web.get(f"/sell/onboarding?next=/items/{lid}")
+    assert out.headers["location"] == STRIPE_LINK
+    cookie = out.headers["set-cookie"]
+    assert "sv_onboarding_next=" in cookie and "Path=/sell/onboarding" in cookie
+    assert "HttpOnly" in cookie and "Max-Age=3600" in cookie
+
+    # Back from Stripe (return_url carries no query): still verifying, so the waiting page.
+    assert "Stripe is checking your details" in web.get("/sell/onboarding").text
+
+    # Check again once Stripe is done: on to the item, and the cookie is cleared.
+    status.mock(return_value=httpx.Response(200, json={"payout_status": "ready"}))
+    done = web.get("/sell/onboarding")
+    assert done.headers["location"] == f"/items/{lid}?payouts=ready"
+    assert "sv_onboarding_next=" in done.headers["set-cookie"]
+    assert (
+        "Max-Age=0" in done.headers["set-cookie"]
+        or "expires=" in done.headers["set-cookie"].lower()
+    )
+    assert web.get("/sell/onboarding").headers["location"] == "/sell?payouts=ready"
+
+
+def test_a_tampered_onboarding_cookie_cannot_send_the_seller_off_site(web, fake, make_token):
+    signed_in(web, fake, make_token)
+    fake.get(f"{PAYMENTS}/connected-accounts/{SUB}/payout-status").mock(
+        return_value=httpx.Response(200, json={"payout_status": "ready"})
+    )
+    web.cookies.set("sv_onboarding_next", "//evil.example", path="/sell/onboarding")
+    assert web.get("/sell/onboarding").headers["location"] == "/?payouts=ready"
+
+
+def test_the_item_page_says_payouts_are_ready(web, fake, make_token):
+    signed_in(web, fake, make_token)
+    lid = listing()["id"]
+    fake.get(f"{LISTINGS}/listings/{lid}").mock(return_value=httpx.Response(200, json=listing()))
+    assert "Payouts are set up" in web.get(f"/items/{lid}?payouts=ready").text
+
+
 # ---------------------------------------------------------------- photos, failures, headers
 
 

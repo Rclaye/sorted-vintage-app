@@ -2,6 +2,7 @@
 {% block title %}{{ listing.title }} · Sorted Vintage{% endblock %}
 {% block content %}
 {% if published %}<p class="notice ok" role="status">Published. It's now in browse and search.</p>{% endif %}
+{% if payouts_ready %}<p class="notice ok" role="status">Payouts are set up. You can publish now.</p>{% endif %}
 <article class="item">
   <div class="photos">
     {% for p in listing.photos %}<img src="{{ p.url }}" alt="{{ listing.title }}, photo {{ loop.index }}">{% endfor %}
