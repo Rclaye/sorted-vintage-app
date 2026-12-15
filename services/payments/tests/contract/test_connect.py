@@ -367,11 +367,63 @@ class TestPayoutStatus:
             ("active", "active", "ready"),
         ],
     )
-    def test_derived_from_both_capabilities(self, api, engine, seller, card, transfers, expected):
+    def test_derived_from_both_capabilities(
+        self, api, engine, stripe_api, seller, card, transfers, expected
+    ):
         sub, auth = seller
-        store_account(engine, sub, new_account_id(), card, transfers)
+        account_id = new_account_id()
+        store_account(engine, sub, account_id, card, transfers)
+        stripe_api.get(f"/v2/core/accounts/{account_id}").mock(
+            return_value=fake_account_read(account_id, card, transfers)
+        )
         response = api.get(f"/connected-accounts/{sub}/payout-status", headers=auth)
         assert response.json() == {"payout_status": expected}
+
+    def test_a_seller_not_ready_yet_gets_what_stripe_says_now(
+        self, api, engine, stripe_api, seller
+    ):
+        # SC-001, 2026-12-14: the last event came while Stripe still said restricted.
+        sub, auth = seller
+        account_id = new_account_id()
+        store_account(engine, sub, account_id, "restricted", "restricted")
+        fetch = stripe_api.get(f"/v2/core/accounts/{account_id}").mock(
+            return_value=fake_account_read(account_id, "active", "active")
+        )
+        response = api.get(f"/connected-accounts/{sub}/payout-status", headers=auth)
+        assert response.json() == {"payout_status": "ready"}
+        assert fetch.call_count == 1
+        assert statuses(engine, account_id) == ("active", "active")
+
+    def test_the_stored_status_stands_when_stripe_cannot_be_asked(
+        self, api, engine, stripe_api, seller
+    ):
+        sub, auth = seller
+        account_id = new_account_id()
+        store_account(engine, sub, account_id, "restricted", "restricted")
+        stripe_api.get(f"/v2/core/accounts/{account_id}").mock(
+            side_effect=httpx.ConnectError("down")
+        )
+        response = api.get(f"/connected-accounts/{sub}/payout-status", headers=auth)
+        assert response.status_code == 200
+        assert response.json() == {"payout_status": "pending"}
+        assert statuses(engine, account_id) == ("restricted", "restricted")
+
+    def test_a_ready_account_is_not_read_from_stripe_again(self, api, engine, stripe_api, seller):
+        sub, auth = seller
+        account_id = new_account_id()
+        store_account(engine, sub, account_id, "active", "active")
+        stripe_api.get(f"/v2/core/accounts/{account_id}").mock(side_effect=AssertionError("asked"))
+        response = api.get(f"/connected-accounts/{sub}/payout-status", headers=auth)
+        assert response.json() == {"payout_status": "ready"}
+
+    def test_listings_reads_the_stored_status_without_asking_stripe(
+        self, api, engine, stripe_api, listings_service
+    ):
+        sub, account_id = uuid.uuid4(), new_account_id()
+        store_account(engine, sub, account_id, "restricted", "restricted")
+        stripe_api.get(f"/v2/core/accounts/{account_id}").mock(side_effect=AssertionError("asked"))
+        response = api.get(f"/connected-accounts/{sub}/payout-status", headers=listings_service)
+        assert response.json() == {"payout_status": "pending"}
 
     def test_listings_reads_any_seller(self, api, engine, listings_service):
         sub = uuid.uuid4()
