@@ -143,6 +143,7 @@ async def item(listing_id: str, request: Request) -> HTMLResponse:
         listing=listing,
         own=own,
         published=request.query_params.get("published") == "1",
+        payouts_ready=request.query_params.get("payouts") == "ready",
         # T073: one key per drawing of the page, so a double click reaches the same order.
         idempotency_key=str(uuid4()),
     )
@@ -262,6 +263,10 @@ async def delete_listing(listing_id: str, request: Request, session: SignedIn) -
     return back(f"/items/{quote(listing_id, safe='')}", error=answer.error or "delete_failed")
 
 
+# Where a seller sent to Stripe was going (an item page), for when they come back ready.
+ONBOARDING_NEXT_COOKIE = "sv_onboarding_next"
+
+
 @router.get("/sell/onboarding")
 async def onboarding(request: Request, session: SignedIn) -> Response:
     """Sends the seller to Stripe's hosted onboarding, and is where Stripe sends them back
@@ -271,7 +276,12 @@ async def onboarding(request: Request, session: SignedIn) -> Response:
     Coming back without payouts ready usually means Stripe is still checking what the seller
     sent (identity, bank account), with nothing left for them to fill in. Sending them straight
     back to Stripe then loops between the two (found in SC-001, 2026-12-13), so the return shows
-    a waiting page instead. The site's own links carry ?start=1 and always go on to Stripe."""
+    a waiting page instead. The site's own links carry ?start=1 and always go on to Stripe.
+
+    Stripe's return_url is the same for every seller, so where they were going (?next, the item
+    they were publishing) is kept in a short-lived cookie on this path while they are at Stripe,
+    and used once payouts are ready; otherwise they would land on /sell and have to find the
+    draft again."""
     svc = services(request)
     status = await svc.call(
         "GET",
@@ -280,8 +290,10 @@ async def onboarding(request: Request, session: SignedIn) -> Response:
     )
     payout_status = status.body.get("payout_status") if status.ok else "unknown"
     if payout_status == "ready":
-        wanted = request.query_params.get("next")
-        return back(safe_next(wanted) if wanted else "/sell", payouts="ready")
+        wanted = request.query_params.get("next") or request.cookies.get(ONBOARDING_NEXT_COOKIE)
+        done = back(safe_next(wanted) if wanted else "/sell", payouts="ready")
+        done.delete_cookie(ONBOARDING_NEXT_COOKIE, path="/sell/onboarding")
+        return done
     params = request.query_params
     returning = not any(k in params for k in ("start", "refresh", "next"))
     if returning and payout_status == "pending":
@@ -290,7 +302,19 @@ async def onboarding(request: Request, session: SignedIn) -> Response:
         "POST", f"{svc.payments}/connected-accounts/me/onboarding-link", token=session.access_token
     )
     if link.ok and link.body.get("url", "").startswith("https://"):
-        return RedirectResponse(link.body["url"], status_code=303)
+        to_stripe = RedirectResponse(link.body["url"], status_code=303)
+        wanted = params.get("next")
+        if wanted:
+            to_stripe.set_cookie(
+                ONBOARDING_NEXT_COOKIE,
+                safe_next(wanted),
+                max_age=3600,
+                path="/sell/onboarding",
+                httponly=True,
+                secure=request.app.state.settings.cookie_secure,
+                samesite="lax",
+            )
+        return to_stripe
     return back("/sell", error=link.error or "provider_unavailable")
 
 
