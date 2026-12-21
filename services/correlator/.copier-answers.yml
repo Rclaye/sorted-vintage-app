@@ -1,0 +1,8 @@
+# Changes here will be overwritten by Copier
+_src_path: templates/service-fastapi
+service_description: Links SLO alerts to the deploys and config changes that likely
+    caused them
+service_name: correlator
+token_check: audience
+uses_database: false
+uses_queue: false
