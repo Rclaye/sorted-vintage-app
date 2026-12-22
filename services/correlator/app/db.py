@@ -7,8 +7,13 @@ The state is derived from Loki, Prometheus and Alertmanager; it holds no secrets
 
 import asyncio
 import contextlib
+import hashlib
+import json
+import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 SCHEMA_VERSION = 1
 
@@ -108,6 +113,53 @@ CREATE TABLE correlation_candidates (
 ) STRICT;
 """
 
+# What a deploy event has as its version when the app runs no image (such as prod at 0 replicas):
+# the gitops commit, cut to 7 characters like the revision.
+_GITOPS_COMMIT = re.compile(r"[0-9a-f]{7}")
+
+
+def utc_text(moment: datetime) -> str:
+    """Always 6 decimals, so that text order is time order."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@dataclass(frozen=True)
+class ChangeEvent:
+    """One deploy event from Argo CD: a sync succeeded and the app is Healthy."""
+
+    env: str
+    app_name: str
+    service: str
+    version: str
+    revision: str
+    deployed_at: datetime
+
+    @property
+    def event_id(self) -> str:
+        parts = [self.env, self.service, self.version, self.revision, utc_text(self.deployed_at)]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    @property
+    def has_image(self) -> bool:
+        return not (self.version == self.revision and _GITOPS_COMMIT.fullmatch(self.version))
+
+
+def classify(event: ChangeEvent, earlier: Sequence[ChangeEvent]) -> str | None:
+    """The change type (research R4), given the same service's earlier events, oldest first.
+
+    None means a re-sync: nothing changed. An Argo CD self-heal is only recognised as one if no
+    commit was merged anywhere in gitops since the last sync; otherwise it carries the newer
+    commit and looks like a config_sync (infra sprints/sprint-6/spikes.md, T213).
+    """
+    if not earlier:
+        return "initial_baseline"
+    if (event.version, event.revision) == (earlier[-1].version, earlier[-1].revision):
+        return None
+    versions = [e.version for e in earlier if e.has_image]
+    if not event.has_image or (versions and event.version == versions[-1]):
+        return "config_sync"
+    return "rollback" if event.version in versions else "image_deploy"
+
 
 class Database:
     def __init__(self, path: str):
@@ -138,6 +190,68 @@ class Database:
             if found < 1:
                 # One transaction, so a crash half way leaves an empty file, not half a schema.
                 conn.executescript(f"BEGIN; {_SCHEMA_V1} PRAGMA user_version = 1; COMMIT;")
+
+    def checkpoint(self, stream_key: str) -> int | None:
+        """The Loki timestamp, in nanoseconds, that this stream was read up to."""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT last_ts_ns FROM miner_checkpoints WHERE stream_key = ?", (stream_key,)
+            ).fetchone()
+        return int(row["last_ts_ns"]) if row else None
+
+    def record_changes(
+        self, events: Iterable[ChangeEvent], stream_key: str, last_ts_ns: int, now: datetime
+    ) -> int:
+        """Classifies and stores new events and moves the checkpoint, in one transaction.
+
+        Returns how many were stored: re-syncs and events already stored are not.
+        """
+        stored = 0
+        with self.connection() as conn:
+            for event in sorted(events, key=lambda e: e.deployed_at):
+                stored += self._record_change(conn, event, now)
+            conn.execute(
+                "INSERT INTO miner_checkpoints VALUES (?, ?, ?) ON CONFLICT (stream_key)"
+                " DO UPDATE SET last_ts_ns = excluded.last_ts_ns, updated_at = excluded.updated_at",
+                (stream_key, str(last_ts_ns), utc_text(now)),
+            )
+        return stored
+
+    @staticmethod
+    def _record_change(conn: sqlite3.Connection, event: ChangeEvent, now: datetime) -> bool:
+        if conn.execute(
+            "SELECT 1 FROM change_events WHERE event_id = ?", (event.event_id,)
+        ).fetchone():
+            return False
+        deployed_at = utc_text(event.deployed_at)
+        rows = conn.execute(
+            "SELECT env, app_name, service, version, revision, deployed_at FROM change_events"
+            " WHERE env = ? AND service = ? AND deployed_at <= ? ORDER BY deployed_at",
+            (event.env, event.service, deployed_at),
+        ).fetchall()
+        earlier = [
+            ChangeEvent(**{**row, "deployed_at": datetime.fromisoformat(row["deployed_at"])})
+            for row in map(dict, rows)
+        ]
+        change_type = classify(event, earlier)
+        if change_type is None:
+            return False
+        conn.execute(
+            "INSERT INTO change_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                event.event_id,
+                event.env,
+                event.app_name,
+                event.service,
+                event.version,
+                event.revision,
+                earlier[-1].version if earlier else None,
+                change_type,
+                deployed_at,
+                utc_text(now),
+            ),
+        )
+        return True
 
     async def check(self) -> None:
         """For /healthz: raises unless the state file opens and has this build's schema."""
