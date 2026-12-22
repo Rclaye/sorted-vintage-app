@@ -6,7 +6,7 @@ adds a service. What else it shows is returned for information, so that a stale 
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -94,31 +94,40 @@ def _distances(entry: str, edges: Sequence[Edge]) -> dict[str, int]:
     return distances
 
 
-async def load_topology(
-    prometheus: Prometheus, sli: str, at: datetime, config: TopologyConfig = DEFAULT_TOPOLOGY
+def confirm(
+    journey: str, runtime: Collection[Edge], config: TopologyConfig = DEFAULT_TOPOLOGY
 ) -> Topology:
-    """The journey of this SLI, and what the runtime graph up to `at` says about its edges."""
-    journey = journey_of(sli)
+    """The journey's static map, and what the edges of the runtime graph say about it."""
     static = set(dict(config.journeys).get(journey, ()))
-    runtime: set[Edge] = set()
-    cause = "no runtime edge confirms it"
-    try:
-        runtime = await _runtime_edges(prometheus, at, config)
-    except SourceError as exc:
-        cause = str(exc)
-    confirmed = static & runtime
-    if not confirmed:
-        log.warning("static service map used alone", extra={"journey": journey, "cause": cause})
+    confirmed = static & set(runtime)
     return Topology(
         journey=journey,
         source="merged" if confirmed else "static_fallback",
         services=journey_services(journey, config),
         confirmed=tuple(sorted(confirmed)),
-        other_runtime_edges=tuple(sorted(runtime - static)),
+        other_runtime_edges=tuple(sorted(set(runtime) - static)),
     )
 
 
-async def _runtime_edges(prometheus: Prometheus, at: datetime, config: TopologyConfig) -> set[Edge]:
+async def load_topology(
+    prometheus: Prometheus, sli: str, at: datetime, config: TopologyConfig = DEFAULT_TOPOLOGY
+) -> Topology:
+    """The journey of this SLI, and what the runtime graph up to `at` says about its edges."""
+    runtime: set[Edge] = set()
+    cause = "no runtime edge confirms it"
+    try:
+        runtime = await runtime_edges(prometheus, at, config)
+    except SourceError as exc:
+        cause = str(exc)
+    topology = confirm(journey_of(sli), runtime, config)
+    if topology.source == "static_fallback":
+        log.warning(
+            "static service map used alone", extra={"journey": topology.journey, "cause": cause}
+        )
+    return topology
+
+
+async def runtime_edges(prometheus: Prometheus, at: datetime, config: TopologyConfig) -> set[Edge]:
     series = await prometheus.query(
         "sum by (client, server, connection_type)"
         f" (increase(traces_service_graph_request_total[{config.runtime_window}]))",

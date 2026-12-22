@@ -274,7 +274,10 @@ def _span(length: timedelta) -> str:
 
 def scoring_sources() -> dict[str, str]:
     """The scoring code, by file name. The only function here that reads files."""
+    # correlate.py decides what the ranker is given. It imports this module, so it is only named.
+    correlate = Path(__file__).with_name("correlate.py")
     paths = [Path(p) for p in (__file__, onset_module.__file__, topology_module.__file__)]
+    paths.append(correlate)
     return {path.name: path.read_text(encoding="utf-8") for path in paths}
 
 

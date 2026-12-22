@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sorted-vintage.local/schemas/evidence-bundle-v1.json",
+  "title": "Failure Lab Evidence Bundle and Ground-Truth Label",
+  "description": "Self-contained offline snapshot for deterministic change-correlation replay and scoring (Constitution Principle IV).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "label",
+    "captured_at",
+    "alert",
+    "change_events",
+    "sli_series",
+    "service_red_series",
+    "topology_edges",
+    "log_templates"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "label": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario_id",
+        "split",
+        "category",
+        "registered_at",
+        "fault_started_at",
+        "fault_reverted_at",
+        "expected_alert",
+        "expected_verdict",
+        "expected_culprit_service",
+        "expected_culprit_version",
+        "rubric"
+      ],
+      "properties": {
+        "scenario_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "split": {
+          "type": "string",
+          "enum": ["tuning", "held_out"]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "direct_bad_image",
+            "downstream_bad_image",
+            "config_sync",
+            "multi_deploy_distraction",
+            "non_change_no_deploy",
+            "non_change_with_prior_deploy",
+            "post_onset_rollback",
+            "benign_deploy_no_alert"
+          ]
+        },
+        "registered_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fault_started_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fault_reverted_at": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "expected_alert": {
+          "type": ["string", "null"]
+        },
+        "expected_verdict": {
+          "type": "string",
+          "enum": ["correlated", "no_correlated_change", "no_alert"]
+        },
+        "expected_culprit_service": {
+          "type": ["string", "null"]
+        },
+        "expected_culprit_version": {
+          "type": ["string", "null"]
+        },
+        "expected_change_type": {
+          "type": ["string", "null"],
+          "enum": ["image_deploy", "config_sync", "rollback", null]
+        },
+        "rubric": {
+          "type": "string",
+          "minLength": 10
+        }
+      }
+    },
+    "alert": {
+      "type": ["object", "null"],
+      "required": ["alert_name", "env", "starts_at", "severity"],
+      "properties": {
+        "alert_name": { "type": "string" },
+        "env": { "type": "string" },
+        "journey": { "type": ["string", "null"] },
+        "severity": { "type": "string" },
+        "fingerprint": { "type": "string" },
+        "starts_at": { "type": "string", "format": "date-time" },
+        "ends_at": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "change_events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["event_id", "env", "service", "version", "revision", "change_type", "deployed_at"],
+        "properties": {
+          "event_id": { "type": "string" },
+          "env": { "type": "string" },
+          "service": { "type": "string" },
+          "version": { "type": "string" },
+          "revision": { "type": "string" },
+          "change_type": {
+            "type": "string",
+            "enum": ["initial_baseline", "image_deploy", "config_sync", "rollback"]
+          },
+          "deployed_at": { "type": "string", "format": "date-time" },
+          "prior_version": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "sli_series": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["metric", "threshold_1x", "samples"],
+        "properties": {
+          "metric": { "type": "string" },
+          "threshold_1x": { "type": "number", "minimum": 0 },
+          "samples": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                { "type": "number" },
+                { "type": "number" }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        }
+      }
+    },
+    "service_red_series": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "number" },
+            { "type": "number" }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        }
+      }
+    },
+    "topology_edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source_service", "target_service", "transport", "source"],
+        "properties": {
+          "source_service": { "type": "string" },
+          "target_service": { "type": "string" },
+          "transport": { "type": "string", "enum": ["sync", "async"] },
+          "source": { "type": "string", "enum": ["runtime_graph", "static_fallback"] }
+        }
+      }
+    },
+    "log_templates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["template_id", "service", "level", "template_text", "version", "status", "first_seen_at"],
+        "properties": {
+          "template_id": { "type": "string" },
+          "service": { "type": "string" },
+          "level": { "type": "string" },
+          "template_text": { "type": "string" },
+          "version": { "type": "string" },
+          "status": { "type": "string", "enum": ["known", "new", "spiking"] },
+          "line_count": { "type": "integer", "minimum": 0 },
+          "rate_per_hour": { "type": "number", "minimum": 0 },
+          "first_seen_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  }
+}

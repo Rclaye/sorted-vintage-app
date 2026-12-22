@@ -11,9 +11,11 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 # Timestamps are UTC ISO-8601 text ("Z"). STRICT makes SQLite enforce the column types.
 _SCHEMA_V1 = """
@@ -177,14 +179,61 @@ def classify(event: ChangeEvent, earlier: Sequence[ChangeEvent]) -> str | None:
     return "rollback" if event.version in versions else "image_deploy"
 
 
+# VerdictSummary in the API contract, and the other columns of correlation_verdicts.
+SUMMARY = (
+    "verdict_id",
+    "incident_id",
+    "alert_name",
+    "env",
+    "journey",
+    "severity",
+    "status",
+    "verdict",
+    "onset_at",
+    "onset_source",
+    "topology_source",
+    "abstention_threshold",
+    "ranker_config_hash",
+    "top_suspect_service",
+    "top_suspect_version",
+    "top_score",
+    "latency_ms",
+    "created_at",
+)
+_VERDICT = (*SUMMARY, "alert_fingerprint", "starts_at", "ends_at")
+_CANDIDATE = (
+    "rank",
+    "event_id",
+    "service",
+    "version",
+    "revision",
+    "change_type",
+    "deployed_at",
+    "post_onset",
+    "total_score",
+    "score_time",
+    "score_graph",
+    "score_logs",
+    "new_error_templates",
+    "spiking_templates",
+)
+# Alerts of one env and journey that start this close together are one incident.
+INCIDENT_WINDOW = timedelta(minutes=60)
+
+
 class Database:
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, read_only: bool = False):
         self.path = path
+        self._read_only = read_only
 
     @contextlib.contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         """One transaction: commits when the block ends, rolls back if it raises."""
-        conn = sqlite3.connect(self.path, timeout=5)
+        if self._read_only:
+            uri = f"{Path(self.path).absolute().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, timeout=5, uri=True)
+        else:
+            conn = sqlite3.connect(self.path, timeout=5)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
@@ -293,6 +342,100 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    # --- What a verdict is made from ---
+
+    def changes(self, env: str, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        """The change events in [since, until], oldest first."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT event_id, env, app_name, service, version, revision, change_type,"
+                " deployed_at, prior_version FROM change_events"
+                " WHERE env = ? AND deployed_at BETWEEN ? AND ? ORDER BY deployed_at, event_id",
+                (env, utc_text(since), utc_text(until)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def signals(self, env: str, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        """The new and spiking templates that began in [since, until), oldest first. A spike with no
+        known beginning is left out: no deploy can be held to have caused it."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT template_id, service, level, template_text, version, status, line_count,"
+                " rate_per_hour, first_seen_at, spike_began_at,"
+                " iif(status = 'new', first_seen_at, spike_began_at) AS began_at"
+                " FROM template_release_counts JOIN log_templates USING (template_id)"
+                " WHERE env = ? AND status IN ('new', 'spiking')"
+                " AND began_at >= ? AND began_at < ? ORDER BY began_at, template_id, version",
+                (env, utc_text(since), utc_text(until)),
+            ).fetchall()
+        return [{key: row[key] for key in row.keys() if key != "began_at"} for row in rows]  # noqa: SIM118
+
+    # --- Verdicts ---
+
+    def incident(self, env: str, journey: str, starts_at: datetime) -> dict[str, Any] | None:
+        """The stored verdict of the incident that an alert with this start belongs to."""
+        first, last = starts_at - INCIDENT_WINDOW, starts_at + INCIDENT_WINDOW
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM correlation_verdicts WHERE env = ? AND journey = ?"
+                " AND starts_at BETWEEN ? AND ? ORDER BY starts_at",
+                (env, journey, utc_text(first), utc_text(last)),
+            ).fetchall()
+        return min(
+            map(dict, rows),
+            key=lambda row: abs(datetime.fromisoformat(row["starts_at"]) - starts_at),
+            default=None,
+        )
+
+    def save_verdict(self, record: dict[str, Any]) -> None:
+        """Stores a verdict with its candidates. One with the same id is replaced whole."""
+        verdict_id = record["verdict_id"]
+        with self.connection() as conn:
+            conn.execute("DELETE FROM correlation_candidates WHERE verdict_id = ?", (verdict_id,))
+            conn.execute("DELETE FROM correlation_verdicts WHERE verdict_id = ?", (verdict_id,))
+            _insert(conn, "correlation_verdicts", {name: record[name] for name in _VERDICT})
+            for candidate in record["candidates"]:
+                row = {name: candidate[name] for name in _CANDIDATE}
+                row |= {"verdict_id": verdict_id, "reasons_json": json.dumps(candidate["reasons"])}
+                _insert(conn, "correlation_candidates", row)
+
+    def resolve(self, verdict_id: str, ends_at: datetime) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE correlation_verdicts SET status = 'resolved', ends_at = ?"
+                " WHERE verdict_id = ?",
+                (utc_text(ends_at), verdict_id),
+            )
+
+    def verdicts(self, env: str | None, verdict: str | None, limit: int) -> list[dict[str, Any]]:
+        """Summaries, the most recent first."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM correlation_verdicts WHERE env = coalesce(?, env)"
+                " AND verdict = coalesce(?, verdict) ORDER BY created_at DESC, verdict_id LIMIT ?",
+                (env, verdict, limit),
+            ).fetchall()
+        return [summary(row) for row in rows]
+
+    def verdict(self, verdict_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM correlation_verdicts WHERE verdict_id = ?", (verdict_id,)
+            ).fetchone()
+            candidates = conn.execute(
+                "SELECT * FROM correlation_candidates WHERE verdict_id = ? ORDER BY rank",
+                (verdict_id,),
+            ).fetchall()
+        if row is None:
+            return None
+        return summary(row) | {
+            "candidates": [
+                {name: c[name] for name in _CANDIDATE}
+                | {"post_onset": bool(c["post_onset"]), "reasons": json.loads(c["reasons_json"])}
+                for c in candidates
+            ]
+        }
+
     async def check(self) -> None:
         """For /healthz: raises unless the state file opens and has this build's schema."""
         await asyncio.to_thread(self._check)
@@ -306,3 +449,13 @@ class Database:
     @staticmethod
     def _version(conn: sqlite3.Connection) -> int:
         return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def summary(record: Mapping[str, Any] | sqlite3.Row) -> dict[str, Any]:
+    return {name: record[name] for name in SUMMARY}
+
+
+def _insert(conn: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
+    """The table and column names are this module's own, never input."""
+    names, marks = ", ".join(row), ", ".join("?" * len(row))
+    conn.execute(f"INSERT INTO {table} ({names}) VALUES ({marks})", list(row.values()))  # noqa: S608

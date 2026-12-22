@@ -1,6 +1,6 @@
-"""Offline tools. Run with: python -m app.cli mine-once --input FILE.
+"""Offline tools. Run with: python -m app.cli COMMAND.
 
-They use the same code as the service and make no network calls. The result is JSON on stdout.
+They use the same code as the service. The result is JSON on stdout.
 """
 
 import argparse
@@ -13,8 +13,12 @@ from itertools import batched
 from pathlib import Path
 from typing import Any
 
-from app.db import ChangeEvent, Database, from_ns
+from app import bundle
+from app.commits import GitError, add_commits
+from app.correlate import evaluate, incident_id, verdict_record
+from app.db import SUMMARY, ChangeEvent, Database, from_ns, summary, utc_text
 from app.miner import LEARNING, Mined, Miner, checkpoint_key, label, to_ns
+from app.ranker import DEFAULT_CONFIG, ranker_config_hash
 from app.sources import CHECKPOINT, LogLine, parse_deploy
 
 PAGE = 1000  # lines, as in Loki.pages
@@ -106,6 +110,38 @@ def _replay(
     }
 
 
+def correlate(args: argparse.Namespace) -> dict[str, Any]:
+    """The verdict on a saved bundle, as GET /correlations/{verdict_id} shows one.
+
+    What a live verdict takes from the clock or at random comes from the bundle here, so that the
+    same bundle always gives the same bytes: the id is made from the incident's, `created_at` is
+    when the bundle was captured, and `latency_ms` is 0.
+    """
+    saved = bundle.load(args.input)
+    alert = saved.evidence.alert
+    if alert is None:
+        nothing = dict.fromkeys(SUMMARY)
+        return nothing | {
+            "verdict": "no_alert",
+            "abstention_threshold": DEFAULT_CONFIG.theta,
+            "ranker_config_hash": ranker_config_hash(),
+            "latency_ms": 0,
+            "created_at": utc_text(saved.captured_at),
+            "candidates": [],
+        }
+    record = verdict_record(
+        alert,
+        evaluate(saved.evidence),
+        verdict_id=f"replay-{incident_id(alert)[:32]}",
+        config_hash=ranker_config_hash(),
+        latency_ms=0,
+        created_at=saved.captured_at,
+    )
+    if args.git_repo:
+        add_commits(record["candidates"], args.git_repo)
+    return summary(record) | {"candidates": record["candidates"]}
+
+
 def _minutes(text: str) -> int:
     value = int(text)
     if value < 0:
@@ -133,6 +169,15 @@ def _parser() -> argparse.ArgumentParser:
         help="how long after a service's first line nothing is new (default: %(default)s)",
     )
     mine.set_defaults(run=mine_once)
+
+    verdict = commands.add_parser("correlate", help="print the verdict on a saved evidence bundle")
+    verdict.add_argument("--input", type=Path, required=True, help="the bundle, a JSON file")
+    verdict.add_argument(
+        "--git-repo",
+        type=Path,
+        help="a local clone, to show the commit behind each candidate; it changes no score",
+    )
+    verdict.set_defaults(run=correlate)
     return parser
 
 
@@ -140,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         result = args.run(args)
-    except (InputError, OSError) as exc:
+    except (InputError, bundle.BundleError, GitError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))

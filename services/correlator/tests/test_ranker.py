@@ -428,11 +428,11 @@ def test_the_hash_changes_with_every_setting():
 
 def test_the_hash_changes_with_the_source_of_each_scoring_module():
     sources = scoring_sources()
-    assert sorted(sources) == ["onset.py", "ranker.py", "topology.py"]
+    assert sorted(sources) == ["correlate.py", "onset.py", "ranker.py", "topology.py"]
     assert "def rank(" in sources["ranker.py"]
     edited = [{**sources, name: text + "#"} for name, text in sources.items()]
     hashes = {ranker_config_hash(sources=s) for s in [sources, *edited]}
-    assert len(hashes) == 4
+    assert len(hashes) == 5
 
 
 def test_the_hash_is_stable_otherwise():
