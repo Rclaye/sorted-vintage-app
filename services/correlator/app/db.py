@@ -266,6 +266,22 @@ class Database:
         )
         return True
 
+    def new_templates(
+        self, env: str | None, service: str | None, status: str | None, limit: int
+    ) -> list[dict]:
+        """New and spiking templates by release, the most recently first seen ones first."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT template_id, env, service, level, template_text, version, status,"
+                " line_count, rate_per_hour, first_seen_at, last_seen_at"
+                " FROM template_release_counts JOIN log_templates USING (template_id)"
+                " WHERE status IN ('new', 'spiking') AND env = coalesce(?, env)"
+                " AND service = coalesce(?, service) AND status = coalesce(?, status)"
+                " ORDER BY first_seen_at DESC, template_id, version LIMIT ?",
+                (env, service, status, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     async def check(self) -> None:
         """For /healthz: raises unless the state file opens and has this build's schema."""
         await asyncio.to_thread(self._check)

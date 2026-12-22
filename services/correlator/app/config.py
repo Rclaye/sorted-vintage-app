@@ -1,7 +1,11 @@
 """Settings, read once from environment variables."""
 
 import os
+import re
 from dataclasses import dataclass
+
+# A Kubernetes name. It goes into a LogQL query, so nothing else is let in.
+NAMESPACE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
 
 
 def _csv(value: str) -> tuple[str, ...]:
@@ -24,6 +28,11 @@ class Settings:
     amqp_url: str = ""
     # The SQLite state file (app/db.py), on the service's volume.
     db_path: str = ""
+    # The log miner (app/miner.py) reads these. With no loki_url it does not run.
+    loki_url: str = ""
+    prometheus_url: str = ""
+    miner_namespaces: tuple[str, ...] = ("sv-dev",)
+    miner_interval_s: int = 300
     # OTLP/HTTP collector, e.g. http://otel-collector.monitoring:4318. Empty disables export.
     otlp_endpoint: str = ""
     public_paths: tuple[str, ...] = ("/healthz", "/metrics")
@@ -36,6 +45,10 @@ class Settings:
             raise RuntimeError("Set JWT_AUDIENCE or JWT_AZP: a service must check one of them.")
         if not self.db_path:
             raise RuntimeError("DB_PATH is not set: the correlator needs its state file.")
+        if self.miner_interval_s < 1:
+            raise RuntimeError("MINER_INTERVAL_S must be at least 1 second.")
+        if not all(NAMESPACE.fullmatch(name) for name in self.miner_namespaces):
+            raise RuntimeError("MINER_NAMESPACES holds something that is not a namespace name.")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -52,6 +65,10 @@ class Settings:
             database_url=env.get("DATABASE_URL", ""),
             amqp_url=env.get("AMQP_URL", ""),
             db_path=env.get("DB_PATH", ""),
+            loki_url=env.get("LOKI_URL", ""),
+            prometheus_url=env.get("PROMETHEUS_URL", ""),
+            miner_namespaces=_csv(env.get("MINER_NAMESPACES", "")) or defaults.miner_namespaces,
+            miner_interval_s=int(env.get("MINER_INTERVAL_S") or defaults.miner_interval_s),
             otlp_endpoint=env.get("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
             public_paths=_csv(env.get("PUBLIC_PATHS", "")) or defaults.public_paths,
         )

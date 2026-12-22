@@ -3,10 +3,11 @@
 import logging
 import time
 
-from prometheus_client import CollectorRegistry, Histogram
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.miner import LEVELS, Mined
 from app.telemetry import tag_from_baggage, tag_scope
 
 log = logging.getLogger("app.request")
@@ -22,6 +23,51 @@ def make_histogram(registry: CollectorRegistry) -> Histogram:
         buckets=BUCKETS,
         registry=registry,
     )
+
+
+class MinerMetrics:
+    """Never a template, version, revision or pod label: those have no upper limit."""
+
+    def __init__(self, registry: CollectorRegistry):
+        by_level = ["service", "env", "level"]
+        self._new = Counter(
+            "log_templates_new",
+            "Log templates never seen before for their service.",
+            by_level,
+            registry=registry,
+        )
+        self._spiking = Counter(
+            "log_templates_spiking",
+            "Error and warning templates at 5 times their rate on the earlier release, or more.",
+            by_level,
+            registry=registry,
+        )
+        self._lines = Counter(
+            "log_templates_mined_lines",
+            "Log lines mined, after redaction.",
+            ["service", "env"],
+            registry=registry,
+        )
+        self._last_success = Gauge(
+            "correlator_miner_last_success_timestamp_seconds",
+            "When the last complete miner cycle ended, in Unix time. 0 before the first.",
+            registry=registry,
+        )
+
+    def record(self, env: str, mined: Mined) -> None:
+        for service, count in mined.lines.items():
+            self._lines.labels(service, env).inc(count)
+            # Shown as 0 from the start: increase() cannot see a counter that begins at 1.
+            for level in LEVELS:
+                self._new.labels(service, env, level)
+                self._spiking.labels(service, env, level)
+        for (service, level), count in mined.new.items():
+            self._new.labels(service, env, level).inc(count)
+        for (service, level), count in mined.spiking.items():
+            self._spiking.labels(service, env, level).inc(count)
+
+    def succeeded(self) -> None:
+        self._last_success.set_to_current_time()
 
 
 def _route_template(scope: Scope) -> str:
