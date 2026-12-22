@@ -163,7 +163,9 @@ def test_a_file_that_is_not_there(tmp_path, capsys):
 
 def test_evaluate_does_not_change_its_evidence(evidence):  # noqa: F811
     before = json.dumps(bundle.to_json(Bundle(LABEL, NOON, evidence)))
-    assert evaluate(evidence) == evaluate(evidence)
+    first = evaluate(evidence)
+    second = evaluate(evidence)
+    assert first == second
     assert json.dumps(bundle.to_json(Bundle(LABEL, NOON, evidence))) == before
 
 
