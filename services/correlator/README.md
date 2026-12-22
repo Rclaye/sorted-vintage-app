@@ -109,6 +109,19 @@ bytes: `verdict_id` is made from the incident, `created_at` is when the bundle w
 `latency_ms` is 0. A bundle without an alert gives `"verdict": "no_alert"`. `--git-repo PATH` adds the
 commits behind each candidate that this local clone has. It changes no score.
 
+### Save an incident
+
+```bash
+python -m app.cli capture --label label.json --env sv-dev --alert-name CheckoutAvailabilityFastBurn \
+  --starts-at 2026-12-22T18:04:30Z --output bundle.json
+```
+
+Run it where the state file and Prometheus can be reached, such as in the service's container.
+`--starts-at` is the alert's `startsAt`. Leave it and `--alert-name` out if no alert fired. The state file (`--db`,
+default `DB_PATH`) is opened read-only, and `--prometheus-url` defaults to `PROMETHEUS_URL`. It writes
+nothing if the output exists, if some evidence cannot be read, if the log miner has not read up to the
+alert yet (this takes one cycle), or if a text still looks like a secret.
+
 ## Develop
 
 ```bash
