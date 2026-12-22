@@ -49,6 +49,18 @@ a release's `line_count` or `rate_per_hour`. Time when the lab was off does not 
 | `log_templates_mined_lines_total` | `service`, `env` |
 | `correlator_miner_last_success_timestamp_seconds` | none |
 
+### Replay a saved log file
+
+```bash
+.venv/bin/python -m app.cli mine-once --input logs.jsonl --changes changes.jsonl
+```
+
+This runs the same miner offline and prints every template as JSON; the same files always give the
+same output. `logs.jsonl` holds `{"ts_ns": 1797940800000000000, "labels": {"namespace": "sv-dev",
+"service": "bff"}, "raw": "..."}` on each line. `changes.jsonl` holds deploy events, either in that
+same form or as `env`, `app`, `service`, `version`, `revision` and `deployed_at`. `--db PATH` keeps
+the state file, and `--learn-minutes N` changes the first hour in which nothing is `new`.
+
 ## Develop
 
 ```bash
