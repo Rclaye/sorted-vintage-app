@@ -15,8 +15,6 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-SCHEMA_VERSION = 1
-
 # Timestamps are UTC ISO-8601 text ("Z"). STRICT makes SQLite enforce the column types.
 _SCHEMA_V1 = """
 CREATE TABLE change_events (
@@ -113,6 +111,18 @@ CREATE TABLE correlation_candidates (
 ) STRICT;
 """
 
+# When a spike began (app/miner.py, _follow_rises). NULL: not known, as for a spike from before
+# this version. The two rise_ columns are the miner's working state for rows that do not spike yet.
+_SCHEMA_V2 = """
+ALTER TABLE template_release_counts ADD COLUMN spike_began_at TEXT;
+ALTER TABLE template_release_counts ADD COLUMN rise_low REAL;
+ALTER TABLE template_release_counts ADD COLUMN rise_low_at TEXT;
+"""
+
+# Each one takes a file from the version before it to its own.
+_MIGRATIONS = (_SCHEMA_V1, _SCHEMA_V2)
+SCHEMA_VERSION = len(_MIGRATIONS)
+
 # What a deploy event has as its version when the app runs no image (such as prod at 0 replicas):
 # the gitops commit, cut to 7 characters like the revision.
 _GITOPS_COMMIT = re.compile(r"[0-9a-f]{7}")
@@ -185,7 +195,8 @@ class Database:
             conn.close()
 
     def migrate(self) -> None:
-        """Creates the tables in a new file. Refuses a file written by a newer correlator."""
+        """Creates the tables in a new file and brings an older one up to date, data included.
+        Refuses a file written by a newer correlator."""
         with self.connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             found = self._version(conn)
@@ -193,9 +204,9 @@ class Database:
                 raise RuntimeError(
                     f"State file has schema version {found}; this build knows {SCHEMA_VERSION}."
                 )
-            if found < 1:
-                # One transaction, so a crash half way leaves an empty file, not half a schema.
-                conn.executescript(f"BEGIN; {_SCHEMA_V1} PRAGMA user_version = 1; COMMIT;")
+            for version, script in enumerate(_MIGRATIONS[found:], start=found + 1):
+                # One transaction each, so a crash half way never leaves half a schema.
+                conn.executescript(f"BEGIN; {script} PRAGMA user_version = {version}; COMMIT;")
 
     def checkpoint(self, stream_key: str) -> int | None:
         """The Loki timestamp, in nanoseconds, that this stream was read up to."""

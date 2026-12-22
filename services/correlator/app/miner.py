@@ -53,6 +53,7 @@ LEARNING = timedelta(hours=1)
 SPIKE_FACTOR = 5
 SPIKE_MIN_EARLIER_RATE = 1.0  # lines an hour
 SPIKE_MIN_LINES = 10
+SPIKE_LEVELS = ("error", "warning")
 MIN_OBSERVED = timedelta(minutes=10)
 # No line from a whole namespace for this long: the lab was off, so nothing was observed.
 SILENCE = timedelta(minutes=10)
@@ -98,6 +99,7 @@ _LEVELS = {
 
 Window = tuple[datetime, datetime]
 TreeKey = tuple[str, str, str]  # env, service, level
+Release = tuple[str, str]  # service, version
 
 
 @dataclass
@@ -152,6 +154,9 @@ def read_line(line: LogLine) -> tuple[str, str]:
     named = (body.get("level"), line.labels.get("level"))
     found = (_LEVELS.get(str(value).lower()) for value in named)
     return next((level for level in found if level), UNKNOWN), text
+
+
+_MIN_OBSERVED_NS = _span_ns(MIN_OBSERVED)
 
 
 class _Tree:
@@ -374,6 +379,8 @@ class _Page:
             )
         }
         self._mined = Mined()
+        # When each error or warning template was logged on each release, for _follow_rises.
+        self._times: dict[Release, dict[str, list[int]]] = {}
 
     def mine(self, lines: Sequence[LogLine], read_to_ns: int) -> Mined:
         lines = [line for line in lines if label(line, "service") != OWN_SERVICE]
@@ -381,7 +388,7 @@ class _Page:
         total: Counter[str] = Counter()
         last_seen: dict[str, int] = {}
         new: set[tuple[str, str]] = set()
-        first_line: dict[tuple[str, str], int] = {}  # by (service, version)
+        first_line: dict[Release, int] = {}
 
         for line in lines:
             service = label(line, "service")
@@ -398,6 +405,9 @@ class _Page:
             counts[template_id, version] += not starting_up
             if not starting_up:
                 first_line.setdefault((service, version), line.ts_ns)
+                if level in SPIKE_LEVELS:
+                    times = self._times.setdefault((service, version), {})
+                    times.setdefault(template_id, []).append(line.ts_ns)
             total[template_id] += 1
             last_seen[template_id] = line.ts_ns
             self._mined.lines[service] += 1
@@ -411,7 +421,9 @@ class _Page:
         # The observed time is read before the new counts go in: it is stored as count / rate.
         observed = self._observed_ns()
         self._conn.executemany(
-            "INSERT INTO template_release_counts VALUES (?, ?, ?, 0, ?, ?)"
+            "INSERT INTO template_release_counts"
+            " (template_id, version, line_count, rate_per_hour, status, updated_at)"
+            " VALUES (?, ?, ?, 0, ?, ?)"
             " ON CONFLICT DO UPDATE SET line_count = line_count + excluded.line_count,"
             " updated_at = excluded.updated_at",
             [
@@ -489,7 +501,7 @@ class _Page:
                 tree.index(row["n"], merged)
         return merged
 
-    def _observed_ns(self) -> dict[tuple[str, str], int]:
+    def _observed_ns(self) -> dict[Release, int]:
         """How long each (service, version) was observed. Every template of a release has the same
         observed time, so any stored count and rate give it back."""
         return {
@@ -507,8 +519,8 @@ class _Page:
         self,
         lines: Sequence[LogLine],
         read_to_ns: int,
-        first_line: dict[tuple[str, str], int],
-        observed: dict[tuple[str, str], int],
+        first_line: dict[Release, int],
+        observed: dict[Release, int],
     ) -> None:
         """Adds this page's time to every release that was live in it, with or without lines."""
         row = self._conn.execute(
@@ -520,6 +532,8 @@ class _Page:
         spans = _observed(points, self._windows)
 
         touched = set(first_line)
+        before = dict(observed)
+        live: dict[Release, list[tuple[int, int]]] = {}  # the time this page adds
         for service in {service for service, _ in [*observed, *first_line]}:
             for start, end in spans:
                 for a, b, version in self._releases.between(service, start, end):
@@ -531,6 +545,7 @@ class _Page:
                         a = max(a, first_line[release])
                     if a < b:
                         observed[release] = observed.get(release, 0) + b - a
+                        live.setdefault(release, []).append((a, b))
                         touched.add(release)
 
         for service, version in sorted(touched):
@@ -543,26 +558,70 @@ class _Page:
                 " (SELECT template_id FROM log_templates WHERE env = ? AND service = ?)",
                 (hours, utc_text(self._now), version, self._env, service),
             )
-            self._mark_spikes(service, version, read_to_ns, observed)
 
-    def _mark_spikes(
-        self,
-        service: str,
-        version: str,
-        read_to_ns: int,
-        observed: dict[tuple[str, str], int],
+        # Only now, so that the rate of the earlier release is up to date if it ends in this page.
+        for service, version in sorted(touched):
+            release = service, version
+            earlier = self._earlier(service, version, read_to_ns, observed)
+            if earlier is None:
+                continue
+            self._follow_rises(release, earlier, before.get(release, 0), live.get(release, []))
+            if (
+                read_to_ns >= self._learned_at[service]
+                and observed.get(release, 0) >= _MIN_OBSERVED_NS
+            ):
+                self._mark_spikes(service, version, earlier)
+
+    def _earlier(
+        self, service: str, version: str, ts_ns: int, observed: dict[Release, int]
+    ) -> str | None:
+        """The release to compare with. One that was hardly observed says nothing about what is
+        usual."""
+        for earlier in self._releases.earlier(service, version, ts_ns):
+            if observed.get((service, earlier), 0) >= _MIN_OBSERVED_NS:
+                return earlier
+        return None
+
+    def _follow_rises(
+        self, release: Release, earlier: str, observed: int, live: Sequence[tuple[int, int]]
     ) -> None:
-        def long_enough(v: str) -> bool:
-            return observed.get((service, v), 0) >= _span_ns(MIN_OBSERVED)
+        """Keeps, for each template that may spike, when it began to come faster than the limit.
 
-        if read_to_ns < self._learned_at[service] or not long_enough(version):
-            return
-        # An earlier release that was hardly observed says nothing about what is usual.
-        earlier = next(
-            filter(long_enough, self._releases.earlier(service, version, read_to_ns)), None
-        )
-        if earlier is None:
-            return
+        A spike is only marked once the release's whole count is over the limit, minutes after it
+        began. So this follows how far the count is ahead of the limit: it falls while lines come
+        slower than that and climbs while they come faster. The spike began where it was lowest.
+        `observed` is how long the release was observed before this page, and `live` what the page
+        adds to that.
+        """
+        for template_id, times in self._times.get(release, {}).items():
+            row = self._conn.execute(
+                "SELECT now.line_count, now.status, now.rise_low, now.rise_low_at,"
+                " coalesce(before.rate_per_hour, 0) AS usual FROM template_release_counts AS now"
+                " LEFT JOIN template_release_counts AS before"
+                "   ON before.template_id = now.template_id AND before.version = ?"
+                " WHERE now.template_id = ? AND now.version = ?",
+                (earlier, template_id, release[1]),
+            ).fetchone()
+            if row["status"] != "known":
+                continue
+            limit = SPIKE_FACTOR * max(SPIKE_MIN_EARLIER_RATE, row["usual"]) / 3600 / SECOND_NS
+            count = row["line_count"] - len(times)
+            low, low_at = row["rise_low"], row["rise_low_at"]
+            if low is None and count:
+                low = 0.0  # its first lines were counted before this was followed: time unknown
+            for ts_ns in times:
+                so_far = observed + sum(max(0, min(end, ts_ns) - start) for start, end in live)
+                ahead = count - limit * so_far
+                if low is None or ahead <= low:
+                    low, low_at = ahead, utc_text(from_ns(ts_ns))
+                count += 1
+            self._conn.execute(
+                "UPDATE template_release_counts SET rise_low = ?, rise_low_at = ?"
+                " WHERE template_id = ? AND version = ?",
+                (low, low_at, template_id, release[1]),
+            )
+
+    def _mark_spikes(self, service: str, version: str, earlier: str) -> None:
         rows = self._conn.execute(
             "SELECT now.template_id, level FROM template_release_counts AS now"
             " JOIN log_templates USING (template_id)"
@@ -583,7 +642,8 @@ class _Page:
         ).fetchall()
         for row in rows:
             self._conn.execute(
-                "UPDATE template_release_counts SET status = 'spiking'"
+                "UPDATE template_release_counts"
+                " SET status = 'spiking', spike_began_at = rise_low_at"
                 " WHERE template_id = ? AND version = ?",
                 (row["template_id"], version),
             )
