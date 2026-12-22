@@ -144,7 +144,7 @@ def test_a_newer_state_file_is_refused(db):
 
 
 def test_healthz_follows_the_state_file(settings):
-    app = create_app(settings, keys=object())
+    app = create_app(settings)
     client = TestClient(app)
     assert client.get("/healthz").json() == {"status": "ok"}
 

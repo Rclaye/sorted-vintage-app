@@ -121,11 +121,11 @@ def _span_ns(delta: timedelta) -> int:
 
 
 def label(line: LogLine, name: str) -> str:
-    return _safe_name(line.labels.get(name, ""))
+    return safe_name(line.labels.get(name, ""))
 
 
 @lru_cache(maxsize=1024)
-def _safe_name(value: str) -> str:
+def safe_name(value: str) -> str:
     """Labels are stored and put in metrics too, so they may hold only a harmless name."""
     return value if NAME.fullmatch(value) and redact(value) == value else UNKNOWN
 

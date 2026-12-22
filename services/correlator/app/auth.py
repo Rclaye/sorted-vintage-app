@@ -1,107 +1,45 @@
-"""JWT validation middleware (FR-003): Keycloak signature, audience and expiry, else 401."""
+"""One static bearer token for every route but /healthz and /metrics (T222).
 
-import logging
-from typing import Any, Protocol
+The callers are Alertmanager and the owner's own scripts, inside the cluster. Neither can get a
+Keycloak token, so the service has a secret of its own.
+"""
 
-import jwt
-from jwt import PyJWKClient
+from hmac import compare_digest
+
 from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.errors import error_response
 
-log = logging.getLogger(__name__)
-
-ALGORITHMS = ["RS256"]
+PUBLIC_PATHS = ("/healthz", "/metrics")
 
 
-class KeyResolver(Protocol):
-    def signing_key(self, token: str) -> Any:
-        """The public key that verifies this token. Raises jwt.PyJWTError if there is none."""
+class TokenAuthMiddleware:
+    """`Authorization: Bearer <CORRELATOR_TOKEN>`, else 401: the same one whatever was wrong."""
 
-
-class KeycloakKeys:
-    """Fetches and caches the realm's public keys from its JWKS endpoint."""
-
-    def __init__(self, jwks_url: str):
-        self._client = PyJWKClient(jwks_url, cache_keys=True, timeout=3)
-
-    def signing_key(self, token: str) -> Any:
-        return self._client.get_signing_key_from_jwt(token).key
-
-
-class AuthUnavailableError(Exception):
-    """The key source cannot be reached, so the token can be neither accepted nor rejected."""
-
-
-class JWTAuthMiddleware:
-    """Every HTTP route needs `Authorization: Bearer <JWT>` except the public paths."""
-
-    def __init__(
-        self,
-        app: ASGIApp,
-        keys: KeyResolver,
-        audience: str = "",
-        authorized_party: str = "",
-        issuer: str = "",
-        public_paths: tuple[str, ...] = ("/healthz", "/metrics"),
-    ):
-        if not issuer or not (audience or authorized_party):
-            raise ValueError("JWT issuer and an audience or authorized party are required.")
+    def __init__(self, app: ASGIApp, token: str):
+        if not token:
+            raise ValueError("A token is required.")
         self.app = app
-        self.keys = keys
-        self.audience = audience
-        self.authorized_party = authorized_party
-        self.issuer = issuer
-        self.public_paths = public_paths
+        self._token = token.encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] in self.public_paths:
-            await self.app(scope, receive, send)
-            return
-
-        request = Request(scope)
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not token.strip():
-            response = self._unauthorized("missing_token", "A bearer token is required.")
-        else:
-            response = self._check(scope, token.strip())
-        if response is not None:
-            await response(scope, receive, send)
-            return
-        await self.app(scope, receive, send)
-
-    def _check(self, scope: Scope, token: str):
-        """Returns an error response, or None after storing the claims on the request."""
-        try:
-            key = self.keys.signing_key(token)
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=ALGORITHMS,
-                audience=self.audience or None,
-                issuer=self.issuer,
-                options={
-                    "require": ["exp", "iss", "aud"] if self.audience else ["exp", "iss"],
-                    "verify_aud": bool(self.audience),
-                },
+        app = self.app
+        if (
+            scope["type"] == "http"
+            and scope["path"] not in PUBLIC_PATHS
+            and not self._is_allowed(Request(scope))
+        ):
+            app = error_response(
+                401,
+                "unauthorized",
+                "A valid bearer token is required.",
+                {"WWW-Authenticate": "Bearer"},
             )
-            # Access tokens only: a Keycloak ID token has the same signature, aud and azp.
-            if claims.get("typ") != "Bearer":
-                raise jwt.InvalidTokenError("not an access token")
-            if self.authorized_party and claims.get("azp") != self.authorized_party:
-                raise jwt.InvalidTokenError("wrong authorized party")
-        except jwt.ExpiredSignatureError:
-            return self._unauthorized("token_expired", "The token has expired.")
-        except jwt.PyJWKClientConnectionError:
-            log.error("cannot reach the Keycloak key endpoint")
-            return error_response(503, "auth_unavailable", "Cannot verify tokens right now.")
-        except jwt.PyJWTError as exc:
-            log.info("token rejected", extra={"reason": type(exc).__name__})
-            return self._unauthorized("invalid_token", "The token is not valid for this service.")
-        scope.setdefault("state", {})["claims"] = claims
-        return None
+        await app(scope, receive, send)
 
-    @staticmethod
-    def _unauthorized(code: str, message: str):
-        return error_response(401, code, message, {"WWW-Authenticate": "Bearer"})
+    def _is_allowed(self, request: Request) -> bool:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        # Bytes: compare_digest refuses text that is not ASCII. Headers are read as Latin-1.
+        given = token.strip().encode("latin-1")
+        return compare_digest(given, self._token) and scheme.lower() == "bearer"
