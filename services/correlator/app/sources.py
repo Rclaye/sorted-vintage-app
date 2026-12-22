@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from app.db import ChangeEvent, Database
+from app.db import ChangeEvent, Database, from_ns
 
 log = logging.getLogger(__name__)
 
@@ -222,7 +222,7 @@ FIRST_READ = timedelta(days=7)
 OVERLAP = timedelta(minutes=5)
 
 _FIELDS = ("env", "app", "service", "version", "revision")
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}")
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}")
 
 
 def parse_deploy(line: LogLine) -> ChangeEvent | None:
@@ -232,7 +232,7 @@ def parse_deploy(line: LogLine) -> ChangeEvent | None:
         values = [body[field] for field in _FIELDS]
     except (ValueError, KeyError, TypeError):
         return None
-    if not all(isinstance(v, str) and _NAME.fullmatch(v) for v in values):
+    if not all(isinstance(v, str) and NAME.fullmatch(v) for v in values):
         return None
     env, app_name, service, version, revision = values
     return ChangeEvent(
@@ -241,8 +241,7 @@ def parse_deploy(line: LogLine) -> ChangeEvent | None:
         service=service,
         version=version,
         revision=revision,
-        deployed_at=datetime.fromtimestamp(line.ts_ns // 1_000_000_000, UTC)
-        + timedelta(microseconds=line.ts_ns % 1_000_000_000 // 1000),
+        deployed_at=from_ns(line.ts_ns),
     )
 
 

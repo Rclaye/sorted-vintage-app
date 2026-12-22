@@ -13,7 +13,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 SCHEMA_VERSION = 1
 
@@ -123,6 +123,12 @@ def utc_text(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def from_ns(ts_ns: int) -> datetime:
+    """A Loki timestamp as a datetime. Whole numbers only: a float would lose microseconds."""
+    seconds, ns = divmod(ts_ns, 1_000_000_000)
+    return datetime.fromtimestamp(seconds, UTC) + timedelta(microseconds=ns // 1000)
+
+
 @dataclass(frozen=True)
 class ChangeEvent:
     """One deploy event from Argo CD: a sync succeeded and the app is Healthy."""
@@ -210,12 +216,19 @@ class Database:
         with self.connection() as conn:
             for event in sorted(events, key=lambda e: e.deployed_at):
                 stored += self._record_change(conn, event, now)
-            conn.execute(
-                "INSERT INTO miner_checkpoints VALUES (?, ?, ?) ON CONFLICT (stream_key)"
-                " DO UPDATE SET last_ts_ns = excluded.last_ts_ns, updated_at = excluded.updated_at",
-                (stream_key, str(last_ts_ns), utc_text(now)),
-            )
+            self.move_checkpoint(conn, stream_key, last_ts_ns, now)
         return stored
+
+    @staticmethod
+    def move_checkpoint(
+        conn: sqlite3.Connection, stream_key: str, last_ts_ns: int, now: datetime
+    ) -> None:
+        """In the caller's transaction, so it moves only together with what was read."""
+        conn.execute(
+            "INSERT INTO miner_checkpoints VALUES (?, ?, ?) ON CONFLICT (stream_key)"
+            " DO UPDATE SET last_ts_ns = excluded.last_ts_ns, updated_at = excluded.updated_at",
+            (stream_key, str(last_ts_ns), utc_text(now)),
+        )
 
     @staticmethod
     def _record_change(conn: sqlite3.Connection, event: ChangeEvent, now: datetime) -> bool:
@@ -252,6 +265,22 @@ class Database:
             ),
         )
         return True
+
+    def new_templates(
+        self, env: str | None, service: str | None, status: str | None, limit: int
+    ) -> list[dict]:
+        """New and spiking templates by release, the most recently first seen ones first."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT template_id, env, service, level, template_text, version, status,"
+                " line_count, rate_per_hour, first_seen_at, last_seen_at"
+                " FROM template_release_counts JOIN log_templates USING (template_id)"
+                " WHERE status IN ('new', 'spiking') AND env = coalesce(?, env)"
+                " AND service = coalesce(?, service) AND status = coalesce(?, status)"
+                " ORDER BY first_seen_at DESC, template_id, version LIMIT ?",
+                (env, service, status, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     async def check(self) -> None:
         """For /healthz: raises unless the state file opens and has this build's schema."""
