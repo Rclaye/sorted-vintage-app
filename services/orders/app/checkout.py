@@ -25,6 +25,11 @@ router = APIRouter()
 # Listings' refusals the buyer should see as they are (contracts/orders.openapi.yaml).
 _PASS_THROUGH = {(403, "own_listing"), (409, "not_available")}
 
+# DELIBERATE FAULT for the Failure Lab's repeat of tuning run 2 (T228), reverted by the next pull
+# request: dev has no currency, so every dev checkout answers 500 before anything is stored or
+# held. The other environments are listed, so prod would keep working if this image got there.
+_CURRENCY = {"test": "usd", "local": "usd", "prod": "usd"}
+
 
 class CheckoutRequest(BaseModel):
     listing_id: uuid.UUID
@@ -49,6 +54,8 @@ def create_order(
     key = idempotency_key.strip()
     order_id = uuid.uuid4()
     tag_order(order_id)
+    if settings.env not in _CURRENCY:
+        raise RuntimeError("no checkout currency is configured for this environment")
 
     earlier = store.claim_key(engine, buyer, key, order_id)
     if earlier is not None:
