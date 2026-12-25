@@ -1,6 +1,6 @@
 """Offline tools. Run with: python -m app.cli COMMAND.
 
-They use the same code as the service. The result is JSON on stdout.
+They use the same code as the service. The result is JSON on stdout (`score` can print Markdown).
 """
 
 import argparse
@@ -20,12 +20,13 @@ from typing import Any
 from app import bundle
 from app.collect import Collected, collect
 from app.commits import GitError, add_commits
-from app.correlate import evaluate, incident_id, verdict_record
-from app.db import SUMMARY, ChangeEvent, Database, from_ns, summary, utc_text
+from app.db import SUMMARY, ChangeEvent, Database, from_ns, utc_text
 from app.emit import SLO_ALERTS
+from app.evaluate import ScoringError, to_json
 from app.miner import LEARNING, Mined, Miner, checkpoint_key, label, to_ns
 from app.ranker import DEFAULT_CONFIG, ranker_config_hash
 from app.redact import UnredactedTextError, assert_clean, redact
+from app.scenarios import markdown, replay, score_folders
 from app.sources import CHECKPOINT, LogLine, Prometheus, parse_deploy
 from app.topology import journey_of
 
@@ -119,17 +120,11 @@ def _replay(
 
 
 def correlate(args: argparse.Namespace) -> dict[str, Any]:
-    """The verdict on a saved bundle, as GET /correlations/{verdict_id} shows one.
-
-    What a live verdict takes from the clock or at random comes from the bundle here, so that the
-    same bundle always gives the same bytes: the id is made from the incident's, `created_at` is
-    when the bundle was captured, and `latency_ms` is 0.
-    """
+    """The verdict on a saved bundle: always the same bytes for the same bundle."""
     saved = bundle.load(args.input)
-    alert = saved.evidence.alert
-    if alert is None:
-        nothing = dict.fromkeys(SUMMARY)
-        return nothing | {
+    verdict = replay(saved)
+    if verdict is None:
+        return dict.fromkeys(SUMMARY) | {
             "verdict": "no_alert",
             "abstention_threshold": DEFAULT_CONFIG.theta,
             "ranker_config_hash": ranker_config_hash(),
@@ -137,17 +132,14 @@ def correlate(args: argparse.Namespace) -> dict[str, Any]:
             "created_at": utc_text(saved.captured_at),
             "candidates": [],
         }
-    record = verdict_record(
-        alert,
-        evaluate(saved.evidence),
-        verdict_id=f"replay-{incident_id(alert)[:32]}",
-        config_hash=ranker_config_hash(),
-        latency_ms=0,
-        created_at=saved.captured_at,
-    )
     if args.git_repo:
-        add_commits(record["candidates"], args.git_repo)
-    return summary(record) | {"candidates": record["candidates"]}
+        add_commits(verdict["candidates"], args.git_repo)
+    return verdict
+
+
+def score(args: argparse.Namespace) -> str:
+    scorecard = score_folders(args.scenarios, args.expected_hash)
+    return markdown(scorecard) if args.markdown else to_json(scorecard)
 
 
 # --- capture ---
@@ -300,6 +292,22 @@ def _parser() -> argparse.ArgumentParser:
     )
     verdict.set_defaults(run=correlate)
 
+    marks = commands.add_parser("score", help="print the scorecard of saved Failure Lab runs")
+    marks.add_argument(
+        "--scenarios",
+        type=Path,
+        nargs="+",
+        required=True,
+        metavar="FOLDER",
+        help="folders of evidence bundles (app/scenarios.py names the files)",
+    )
+    marks.add_argument(
+        "--expected-hash",
+        help="the ranker_config_hash of the freeze; required if there are held-out runs",
+    )
+    marks.add_argument("--markdown", action="store_true", help="to read, instead of JSON")
+    marks.set_defaults(run=score)
+
     save = commands.add_parser(
         "capture",
         help="save the evidence of one incident as a bundle; reads the state file and Prometheus",
@@ -336,12 +344,16 @@ def main(argv: list[str] | None = None) -> int:
         bundle.BundleError,
         CaptureError,
         GitError,
+        ScoringError,
         UnredactedTextError,
         OSError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(result, indent=2))
+    if isinstance(result, str):
+        sys.stdout.write(result)
+    else:
+        print(json.dumps(result, indent=2))
     return 0
 
 
