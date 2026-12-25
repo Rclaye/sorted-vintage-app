@@ -60,6 +60,8 @@ class Run:
     change_events: Sequence[Mapping[str, Any]]
     # Shaped like VerdictDetail; None if nothing was evaluated.
     verdict: Mapping[str, Any] | None
+    # The verdict of an offline replay. Its latency is not that of the live service: not counted.
+    replayed: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,7 +163,9 @@ def _check(run: Run) -> _Case:
         correlator=_Answer(None) if verdict is None else _answer(scenario_id, verdict),
         naive=_most_recent_deploy(scenario_id, run),
         config_hash=None if verdict is None else _text(scenario_id, verdict, "ranker_config_hash"),
-        latency_ms=None if verdict is None else _whole(scenario_id, verdict, "latency_ms"),
+        latency_ms=None
+        if verdict is None or run.replayed
+        else _whole(scenario_id, verdict, "latency_ms"),
     )
 
 

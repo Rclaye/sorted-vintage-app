@@ -122,6 +122,28 @@ default `DB_PATH`) is opened read-only, and `--prometheus-url` defaults to `PROM
 nothing if the output exists, if some evidence cannot be read, if the log miner has not read up to the
 alert yet (this takes one cycle), or if a text still looks like a secret.
 
+### Score the Failure Lab runs
+
+```bash
+python -m app.cli score --scenarios path/to/held_out --expected-hash HASH --markdown
+```
+
+This prints the scorecard of the saved runs in one or more folders, as JSON without `--markdown`. It uses
+no network and no clock. For each scenario a folder has:
+
+| File | What |
+| --- | --- |
+| `NAME.label.json` | The label, written before the run (optional) |
+| `NAME.json` | The bundle that `capture` saved, with the label in it |
+| `NAME.verdict.json` | What the live service said: `GET /correlations/{verdict_id}` (optional) |
+
+- The live answer is scored if there is one, so a live failure is a miss even if the replay is right.
+  Where the replay says something else, the scorecard lists it.
+- Without it the replay is scored, and the scorecard says so. Only live verdicts have a latency.
+- `--expected-hash` is the `ranker_config_hash` of the freeze. Held-out runs need it, and code with
+  another hash is refused.
+- A scenario without a bundle, or a file that cannot be read, is refused and never left out.
+
 ## Develop
 
 ```bash
