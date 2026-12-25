@@ -1,21 +1,33 @@
-"""Offline tools. Run with: python -m app.cli mine-once --input FILE.
+"""Offline tools. Run with: python -m app.cli COMMAND.
 
-They use the same code as the service and make no network calls. The result is JSON on stdout.
+They use the same code as the service. The result is JSON on stdout.
 """
 
 import argparse
+import asyncio
+import dataclasses
 import json
+import os
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
 from typing import Any
 
-from app.db import ChangeEvent, Database, from_ns
+from app import bundle
+from app.collect import Collected, collect
+from app.commits import GitError, add_commits
+from app.correlate import evaluate, incident_id, verdict_record
+from app.db import SUMMARY, ChangeEvent, Database, from_ns, summary, utc_text
+from app.emit import SLO_ALERTS
 from app.miner import LEARNING, Mined, Miner, checkpoint_key, label, to_ns
-from app.sources import CHECKPOINT, LogLine, parse_deploy
+from app.ranker import DEFAULT_CONFIG, ranker_config_hash
+from app.redact import UnredactedTextError, assert_clean, redact
+from app.sources import CHECKPOINT, LogLine, Prometheus, parse_deploy
+from app.topology import journey_of
 
 PAGE = 1000  # lines, as in Loki.pages
 
@@ -106,6 +118,151 @@ def _replay(
     }
 
 
+def correlate(args: argparse.Namespace) -> dict[str, Any]:
+    """The verdict on a saved bundle, as GET /correlations/{verdict_id} shows one.
+
+    What a live verdict takes from the clock or at random comes from the bundle here, so that the
+    same bundle always gives the same bytes: the id is made from the incident's, `created_at` is
+    when the bundle was captured, and `latency_ms` is 0.
+    """
+    saved = bundle.load(args.input)
+    alert = saved.evidence.alert
+    if alert is None:
+        nothing = dict.fromkeys(SUMMARY)
+        return nothing | {
+            "verdict": "no_alert",
+            "abstention_threshold": DEFAULT_CONFIG.theta,
+            "ranker_config_hash": ranker_config_hash(),
+            "latency_ms": 0,
+            "created_at": utc_text(saved.captured_at),
+            "candidates": [],
+        }
+    record = verdict_record(
+        alert,
+        evaluate(saved.evidence),
+        verdict_id=f"replay-{incident_id(alert)[:32]}",
+        config_hash=ranker_config_hash(),
+        latency_ms=0,
+        created_at=saved.captured_at,
+    )
+    if args.git_repo:
+        add_commits(record["candidates"], args.git_repo)
+    return summary(record) | {"candidates": record["candidates"]}
+
+
+# --- capture ---
+
+
+class CaptureError(RuntimeError):
+    """The run cannot be saved as it was, so nothing is."""
+
+
+def capture(args: argparse.Namespace) -> dict[str, Any]:
+    if args.output.exists():
+        raise FileExistsError(f"{args.output} exists: a bundle is never overwritten")
+    label = bundle.read_json(args.label)
+    bundle.check_label(label)
+    alert = _alert(args)
+    now = datetime.now(UTC)
+    db = Database(str(args.db), read_only=True)
+    try:
+        asyncio.run(db.check())
+        until = _until(alert, label, db, args.env, now)
+    except (sqlite3.Error, RuntimeError) as exc:
+        raise CaptureError(f"{args.db}: not a state file that can be read ({exc})") from exc
+    if until > now:
+        raise CaptureError("the alert or the end of the fault is in the future")
+
+    collected = asyncio.run(_collect(args.prometheus_url, db, args.env, until, alert))
+    if collected.unread:
+        causes = "; ".join(f"{name}: {why}" for name, why in sorted(collected.unread.items()))
+        raise CaptureError(f"not everything could be read. {causes}")
+    if collected.mined_to is not None and collected.mined_to < until:
+        raise CaptureError(
+            f"the log lines are only read up to {utc_text(collected.mined_to)} yet:"
+            f" try again once the service has read up to {utc_text(until)}"
+        )
+    body = bundle.to_json(bundle.Bundle(label, now, _redacted(collected.evidence)))
+    for text in _texts(body):
+        assert_clean(text)
+    bundle.parse(body)  # the file has to be one that `correlate` takes
+    with args.output.open("x", encoding="utf-8") as file:
+        file.write(json.dumps(body, separators=(",", ":")) + "\n")
+    counts = ("change_events", "log_templates", "sli_series", "service_red_series")
+    return {
+        "output": str(args.output),
+        "scenario_id": label["scenario_id"],
+        "alert": body["alert"],
+        "until": utc_text(until),
+        **{name: len(body[name]) for name in counts},
+    }
+
+
+def _alert(args: argparse.Namespace) -> bundle.Alert | None:
+    """The same alert as the webhook makes of its labels."""
+    if (args.alert_name is None) != (args.starts_at is None):
+        raise CaptureError("give both --alert-name and --starts-at, or neither if no alert fired")
+    if args.alert_name is None:
+        return None
+    slo = SLO_ALERTS.get(args.alert_name)
+    severity = "unknown"
+    if slo:
+        severity = "critical" if args.alert_name.endswith("FastBurn") else "warning"
+    return bundle.Alert(
+        alert_name=args.alert_name,
+        env=args.env,
+        starts_at=args.starts_at,
+        severity=severity,
+        journey=journey_of(slo) if slo else bundle.PLATFORM,
+        slo=slo,
+    )
+
+
+def _until(
+    alert: bundle.Alert | None, label: dict[str, Any], db: Database, env: str, now: datetime
+) -> datetime:
+    """The alert, else the end of the fault, else as far as the logs were read."""
+    if alert is not None:
+        return alert.starts_at
+    if label["fault_reverted_at"] is not None:
+        return bundle.parse_time(label["fault_reverted_at"])
+    seen_ns = db.checkpoint(checkpoint_key(env))
+    return now if seen_ns is None else from_ns(seen_ns)
+
+
+async def _collect(
+    url: str, db: Database, env: str, until: datetime, alert: bundle.Alert | None
+) -> Collected:
+    prometheus = Prometheus(url) if url else None
+    try:
+        return await collect(db, prometheus, env, until, alert)
+    finally:
+        if prometheus is not None:
+            await prometheus.aclose()
+
+
+def _redacted(evidence: bundle.Evidence) -> bundle.Evidence:
+    """The texts are redacted before they are stored. Once more, in case the rules have grown."""
+    templates = tuple(
+        dataclasses.replace(t, template_text=redact(t.template_text)) for t in evidence.templates
+    )
+    return dataclasses.replace(evidence, templates=templates)
+
+
+def _texts(value: Any) -> Iterator[str]:
+    """Each text on its own: in one long text, the end of one can look like the start of a secret
+    that runs into the next."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            yield name
+            yield from _texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _texts(item)
+
+
 def _minutes(text: str) -> int:
     value = int(text)
     if value < 0:
@@ -133,6 +290,40 @@ def _parser() -> argparse.ArgumentParser:
         help="how long after a service's first line nothing is new (default: %(default)s)",
     )
     mine.set_defaults(run=mine_once)
+
+    verdict = commands.add_parser("correlate", help="print the verdict on a saved evidence bundle")
+    verdict.add_argument("--input", type=Path, required=True, help="the bundle, a JSON file")
+    verdict.add_argument(
+        "--git-repo",
+        type=Path,
+        help="a local clone, to show the commit behind each candidate; it changes no score",
+    )
+    verdict.set_defaults(run=correlate)
+
+    save = commands.add_parser(
+        "capture",
+        help="save the evidence of one incident as a bundle; reads the state file and Prometheus",
+    )
+    save.add_argument("--label", type=Path, required=True, help="the scenario's label, a JSON file")
+    save.add_argument("--env", required=True, help="the namespace, such as sv-dev")
+    save.add_argument("--alert-name", help="leave it out, with --starts-at, if no alert fired")
+    save.add_argument(
+        "--starts-at", type=bundle.parse_time, help="the alert's startsAt, exactly as sent"
+    )
+    save.add_argument("--output", type=Path, required=True, help="the new file")
+    save.add_argument(
+        "--db",
+        type=Path,
+        default=os.environ.get("DB_PATH") or None,
+        required=not os.environ.get("DB_PATH"),
+        help="the service's state file, opened read-only (default: DB_PATH)",
+    )
+    save.add_argument(
+        "--prometheus-url",
+        default=os.environ.get("PROMETHEUS_URL", ""),
+        help="default: PROMETHEUS_URL",
+    )
+    save.set_defaults(run=capture)
     return parser
 
 
@@ -140,7 +331,14 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         result = args.run(args)
-    except (InputError, OSError) as exc:
+    except (
+        InputError,
+        bundle.BundleError,
+        CaptureError,
+        GitError,
+        UnredactedTextError,
+        OSError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))

@@ -10,7 +10,8 @@ changes with `copier update`. Its manifests and RED dashboard live in
 
 - `GET /healthz`: 200 `{"status":"ok"}`, or 503 when a dependency is unreachable. No token.
 - `GET /metrics`: Prometheus text, `http_server_request_duration_seconds{method,route,status}`. No token.
-- Everything else needs `Authorization: Bearer <Keycloak JWT>` with audience `correlator`; otherwise 401.
+- Everything else needs `Authorization: Bearer <CORRELATOR_TOKEN>`; otherwise 401, with the same answer for
+  a missing and a wrong token. Alertmanager cannot get a Keycloak token, so this service has one of its own.
 - Errors: `{"error": "<machine_code>", "message": "<human text>"}`. Raise `app.errors.ApiError`.
 - Logs: JSON lines with `timestamp`, `level`, `service`, `env`, `trace_id`, `span_id`, `message`.
 
@@ -19,16 +20,18 @@ changes with `copier update`. Its manifests and RED dashboard live in
 | Variable | Meaning |
 | --- | --- |
 | `ENV` | `dev`, `prod` or `local`; appears in every log line |
-| `JWKS_URL`, `JWT_ISSUER` | Keycloak realm keys and issuer |
-| `JWT_AUDIENCE` or `JWT_AZP` | Required audience, or required authorized party (`token_check`) |
+| `CORRELATOR_TOKEN` | The bearer token of every protected route; required, the service does not start without it |
 | `DATABASE_URL`, `AMQP_URL` | Dependencies `/healthz` probes (TCP connect); empty means not used |
 | `DB_PATH` | The SQLite state file on the service's volume; required |
-| `LOKI_URL` | Loki base URL, such as `http://loki.monitoring:3100`; empty means the log miner does not run |
-| `PROMETHEUS_URL` | Prometheus base URL, to find the noisy minutes after the lab starts; empty means they are not left out |
+| `LOKI_URL` | Loki base URL, such as `http://loki.monitoring:3100`; empty means the log miner does not run, and every verdict is `degraded` |
+| `PROMETHEUS_URL` | Prometheus base URL, to find the noisy minutes after the lab starts; empty means they are not left out, and every verdict on a journey is `degraded` |
+| `GRAFANA_URL` | Grafana base URL without a path, such as `http://grafana.monitoring`; empty means no annotations |
+| `GRAFANA_USER`, `GRAFANA_PASSWORD` | A Grafana login that may write annotations |
 | `MINER_NAMESPACES` | Comma-separated namespaces whose logs are mined (default `sv-dev`) |
 | `MINER_INTERVAL_S` | Seconds between two miner cycles (default `300`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP collector base URL; empty disables export |
-| `PUBLIC_PATHS` | Comma-separated paths that skip the JWT check (default `/healthz,/metrics`) |
+
+A URL that holds a login is refused. `JWT_*`, `JWKS_URL` and `PUBLIC_PATHS` are no longer read.
 
 ## Log miner
 
@@ -60,6 +63,64 @@ same output. `logs.jsonl` holds `{"ts_ns": 1797940800000000000, "labels": {"name
 "service": "bff"}, "raw": "..."}` on each line. `changes.jsonl` holds deploy events, either in that
 same form or as `env`, `app`, `service`, `version`, `revision` and `deployed_at`. `--db PATH` keeps
 the state file, and `--learn-minutes N` changes the first hour in which nothing is `new`.
+
+## Change correlation
+
+`POST /webhooks/alertmanager` takes an Alertmanager notice. For each new incident the service reads the
+latest deploys and log lines, finds when the symptom began, and ranks the changes before that. It answers
+within 25 seconds. The same evidence always gives the same verdict:
+
+| Verdict | Meaning |
+| --- | --- |
+| `correlated` | The first candidate scores at least the threshold: it is the suspect |
+| `no_correlated_change` | No change before the symptom scores enough |
+| `degraded` | Evidence could not be read, so nothing is suspected. The next notice judges it again |
+
+- Alerts of one environment and journey that start within 60 minutes of each other are one incident, with
+  one verdict. A `resolved` notice sets its `status` and `ends_at`.
+- An alert without a known `slo` label is about the `platform`: its onset is its start, and there is no
+  service map to score with.
+- A malformed notice is a 400. Trouble with the evidence is a stored `degraded` verdict and a 200.
+
+`GET /correlations` (`env`, `verdict`, `limit`) lists the verdicts, newest first, and
+`GET /correlations/{verdict_id}` adds the candidates with their scores and reasons.
+
+Each verdict is stored, and then written out three times. A failure of these never changes the verdict:
+
+- one JSON log line with `"event": "correlation_verdict"`;
+- one Grafana annotation at the onset, with the tag `correlation`. The client can do nothing else in Grafana;
+- metrics. Names that are not known count as `other`:
+
+| Metric | Labels |
+| --- | --- |
+| `change_correlations_total` | `env`, `alertname`, `verdict` |
+| `change_correlation_duration_seconds` | `env` |
+| `change_correlation_annotation_failures_total` | none |
+
+### Judge a saved incident again
+
+```bash
+.venv/bin/python -m app.cli correlate --input bundle.json
+```
+
+This judges an evidence bundle (`app/evidence-bundle.schema.json`) with the same code as the webhook, and
+prints the verdict as JSON. It uses no network and no clock, and the same bundle always gives the same
+bytes: `verdict_id` is made from the incident, `created_at` is when the bundle was captured, and
+`latency_ms` is 0. A bundle without an alert gives `"verdict": "no_alert"`. `--git-repo PATH` adds the
+commits behind each candidate that this local clone has. It changes no score.
+
+### Save an incident
+
+```bash
+python -m app.cli capture --label label.json --env sv-dev --alert-name CheckoutAvailabilityFastBurn \
+  --starts-at 2026-12-22T18:04:30Z --output bundle.json
+```
+
+Run it where the state file and Prometheus can be reached, such as in the service's container.
+`--starts-at` is the alert's `startsAt`. Leave it and `--alert-name` out if no alert fired. The state file (`--db`,
+default `DB_PATH`) is opened read-only, and `--prometheus-url` defaults to `PROMETHEUS_URL`. It writes
+nothing if the output exists, if some evidence cannot be read, if the log miner has not read up to the
+alert yet (this takes one cycle), or if a text still looks like a secret.
 
 ## Develop
 

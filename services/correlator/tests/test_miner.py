@@ -374,6 +374,62 @@ def test_a_rollback_is_compared_with_the_release_it_replaced(db, miner):
     assert mine(miner, lines).spiking == {}  # 29 an hour on A, about 54 on B
 
 
+# --- When a spike began ---
+
+
+def spike_began(db: Database, version=B) -> str | None:
+    [row] = query(
+        db,
+        "SELECT spike_began_at FROM template_release_counts JOIN log_templates USING (template_id)"
+        " WHERE template_text = 'slow answer' AND version = ? AND status = 'spiking'",
+        version,
+    )
+    return row["spike_began_at"]
+
+
+def minute_text(minute: float) -> str:
+    return utc_text(NOON + timedelta(minutes=minute))
+
+
+@pytest.mark.parametrize("page", [10, 100, 5000])
+@pytest.mark.parametrize(
+    ("began", "count"),
+    [
+        (241, 40),  # at once
+        (285, 90),  # 45 minutes after the deploy, though it was logged at its usual rate before
+    ],
+)
+def test_a_spike_began_when_the_lines_began_to_come_faster(db, miner, page, began, count):
+    """Not when it was marked, nor when the release first logged it: a fault long after an
+    innocent deploy must not look like that deploy's doing."""
+    deploy(db, 0, A)
+    deploy(db, 240, B)
+    lines = beat(0, 330)
+    lines += [line(n * 15 + 0.5, "slow answer") for n in range(began // 15)]  # 4 an hour
+    lines += [line(began + n / 4, "slow answer") for n in range(count)]
+    lines.sort(key=lambda x: x.ts_ns)
+    for start in range(0, len(lines), page):
+        mine(miner, lines[start : start + page])
+    assert spike_began(db) == minute_text(began)
+
+
+def test_a_marked_spike_keeps_its_beginning(db, miner):
+    spike(db, miner, before=10, after=60)
+    began = spike_began(db)
+    assert began == minute_text(240.5)
+    mine(miner, [*beat(301, 900), *(line(800 + n / 50, "slow answer") for n in range(900))])
+    assert spike_began(db) == began
+
+
+def test_a_spike_that_was_under_way_before_it_was_followed_has_no_known_beginning(db, miner):
+    """As after the upgrade from schema version 1. No time is better than a wrong one."""
+    spike(db, miner, before=10, after=100, minutes=9)
+    with db.connection() as conn:
+        conn.execute("UPDATE template_release_counts SET rise_low = NULL, rise_low_at = NULL")
+    mine(miner, [*beat(250, 252), line(250.5, "slow answer")])
+    assert spike_began(db) is None
+
+
 # --- Startup windows ---
 
 

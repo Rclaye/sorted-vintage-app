@@ -18,9 +18,9 @@ from app.db import ChangeEvent, Database
 from app.main import create_app, mine_forever
 from app.metrics import MinerMetrics
 from app.miner import Mined, Miner, to_ns
+from app.mining import MiningCycle
 from app.sources import LogLine, Loki
-from tests.conftest import StaticKeys
-from tests.test_auth import bearer
+from tests.conftest import bearer
 from tests.test_redact import PLANTED
 
 GAUGE = "correlator_miner_last_success_timestamp_seconds"
@@ -53,9 +53,8 @@ def lines(*messages: str, minutes_ago=30.0) -> list[tuple[datetime, str]]:
     return [(at, json.dumps({"level": "ERROR", "message": m})) for m in messages]
 
 
-def service_app(settings, private_key, loki=None, **kwargs):
-    keys = StaticKeys(private_key.public_key())
-    return create_app(settings, keys=keys, checks={}, loki=loki, **kwargs)
+def service_app(settings, loki=None, **kwargs):
+    return create_app(settings, checks={}, loki=loki, **kwargs)
 
 
 def value(text: str, series: str) -> float:
@@ -73,17 +72,17 @@ def wait_for(condition) -> None:
 # --- The loop ---
 
 
-def test_without_loki_the_loop_does_not_start(settings, private_key, monkeypatch):
+def test_without_loki_the_loop_does_not_start(settings, monkeypatch):
     async def fail(*_args):
         raise AssertionError("started")
 
     monkeypatch.setattr(main, "mine_forever", fail)
-    with TestClient(service_app(settings, private_key)) as client:
+    with TestClient(service_app(settings)) as client:
         assert client.get("/healthz").status_code == 200
         assert value(client.get("/metrics").text, GAUGE) == 0
 
 
-def test_a_cycle_stores_deploys_then_mines_with_them(settings, private_key, make_token):
+def test_a_cycle_stores_deploys_then_mines_with_them(settings):
     deploy = {"env": "sv-dev", "app": "payments-dev", "service": "payments"}
     deploy |= {"version": "aaaaaaaaaaaa", "revision": "1111111"}
     deployed = datetime.now(UTC) - timedelta(minutes=40)
@@ -95,7 +94,7 @@ def test_a_cycle_stores_deploys_then_mines_with_them(settings, private_key, make
     )
     closed = []
     loki.aclose = lambda real=loki.aclose: closed.append(1) or real()
-    app = service_app(settings, private_key, loki)
+    app = service_app(settings, loki)
     with TestClient(app) as client:
         wait_for(lambda: value(client.get("/metrics").text, GAUGE) > 0)
         text = client.get("/metrics").text
@@ -131,7 +130,8 @@ async def test_a_failed_cycle_is_logged_and_the_next_one_runs(settings, caplog):
     loki = loki_with({"payments": lines("boom")}, fail)
     with pytest.MonkeyPatch.context() as patch, contextlib.suppress(asyncio.CancelledError):
         patch.setattr(main.asyncio, "sleep", sleep)
-        await mine_forever(loki, None, Miner(db), settings, metrics)
+        cycle = MiningCycle(loki, None, Miner(db), settings.miner_namespaces, metrics)
+        await mine_forever(cycle, settings.miner_interval_s)
     assert gauges[:2] == [0, 0]
     assert gauges[2] == pytest.approx(time.time(), abs=60)
     assert caplog.text.count("miner cycle failed") == 2
@@ -139,9 +139,7 @@ async def test_a_failed_cycle_is_logged_and_the_next_one_runs(settings, caplog):
     assert [("argocd" in q) for q in seen] == [True, True, True, False]
 
 
-def test_healthz_answers_while_a_page_is_mined_and_shutdown_is_clean(
-    settings, private_key, monkeypatch
-):
+def test_healthz_answers_while_a_page_is_mined_and_shutdown_is_clean(settings, monkeypatch):
     started = []
 
     def slow(*_args):
@@ -150,7 +148,7 @@ def test_healthz_answers_while_a_page_is_mined_and_shutdown_is_clean(
         return Mined()
 
     monkeypatch.setattr(Miner, "mine_page", slow)
-    app = service_app(settings, private_key, loki_with({"payments": lines("boom")}))
+    app = service_app(settings, loki_with({"payments": lines("boom")}))
     with TestClient(app) as client:
         wait_for(lambda: started)
         before = time.perf_counter()
@@ -162,9 +160,9 @@ def test_healthz_answers_while_a_page_is_mined_and_shutdown_is_clean(
 
 
 @pytest.fixture
-def listing(settings, private_key, make_token):
+def listing(settings):
     """A client whose database has a new template on orders and a spiking one on payments."""
-    app = service_app(settings, private_key)
+    app = service_app(settings)
     db: Database = app.state.db
     noon = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
     for minute, version in ((0, "aaaaaaaaaaaa"), (100, "bbbbbbbbbbbb")):
@@ -183,7 +181,7 @@ def listing(settings, private_key, make_token):
     page.sort(key=lambda x: x.ts_ns)
     Miner(db).mine_page("sv-dev", page, page[-1].ts_ns, noon)
     client = TestClient(app)
-    return lambda query="": client.get(f"/templates/new{query}", headers=bearer(make_token()))
+    return lambda query="": client.get(f"/templates/new{query}", headers=bearer())
 
 
 def test_the_list_needs_a_token(client):
@@ -302,4 +300,4 @@ def test_miner_settings_come_from_the_environment(monkeypatch):
 )
 def test_unusable_miner_settings_refuse_to_start(settings, bad):
     with pytest.raises(RuntimeError, match="MINER_"):
-        create_app(dataclasses.replace(settings, **bad), keys=object(), checks={})
+        create_app(dataclasses.replace(settings, **bad), checks={})

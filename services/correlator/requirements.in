@@ -1,6 +1,5 @@
 fastapi
 uvicorn[standard]
-PyJWT[crypto]
 prometheus-client
 httpx
 opentelemetry-sdk

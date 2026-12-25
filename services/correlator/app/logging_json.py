@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from opentelemetry import trace
 
+from app.redact import redact
 from app.telemetry import current_tags
 
 _STANDARD = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime", "taskName"}
@@ -33,12 +34,14 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
         for key, value in record.__dict__.items():
-            if key not in _STANDARD and key not in body:
+            # A verdict is about another env than the one this service runs in, and says so.
+            if key not in _STANDARD and (key not in body or key in ("env", "level")):
                 body[key] = value
         for key, value in current_tags().items():
             body.setdefault(key, value)
         if record.exc_info:
-            body["exception"] = self.formatException(record.exc_info)
+            # Its message can quote what was being handled.
+            body["exception"] = redact(self.formatException(record.exc_info))
         return json.dumps(body, default=str)
 
 

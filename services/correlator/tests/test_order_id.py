@@ -5,6 +5,7 @@ import logging
 from opentelemetry import baggage, propagate
 
 from app.telemetry import ORDER_ID, current_tags, order_scope, tag_order, tag_scope
+from tests.conftest import bearer
 
 ORDER = "22222222-2222-4222-8222-222222222222"
 OTHER = "33333333-3333-4333-8333-333333333333"
@@ -26,11 +27,9 @@ def add_tagging_route(client):
         return {"ok": True}
 
 
-def test_a_tagged_request_carries_order_id_on_its_span_and_every_log_line(
-    client, spans, log_lines, make_token
-):
+def test_a_tagged_request_carries_order_id_on_its_span_and_every_log_line(client, spans, log_lines):
     add_tagging_route(client)
-    headers = {"Authorization": f"Bearer {make_token()}"}
+    headers = bearer()
 
     assert client.get(f"/tagged/{ORDER}", headers=headers).status_code == 200
 
@@ -43,9 +42,9 @@ def test_a_tagged_request_carries_order_id_on_its_span_and_every_log_line(
     assert server and server[0].attributes[ORDER_ID] == ORDER
 
 
-def test_the_next_request_starts_untagged(client, log_lines, make_token):
+def test_the_next_request_starts_untagged(client, log_lines):
     add_tagging_route(client)
-    headers = {"Authorization": f"Bearer {make_token()}"}
+    headers = bearer()
     client.get(f"/tagged/{ORDER}", headers=headers)
     client.get("/untagged", headers=headers)
 
@@ -53,10 +52,10 @@ def test_the_next_request_starts_untagged(client, log_lines, make_token):
     assert ORDER_ID not in line
 
 
-def test_an_order_id_arriving_in_baggage_tags_the_request(client, spans, log_lines, make_token):
+def test_an_order_id_arriving_in_baggage_tags_the_request(client, spans, log_lines):
     add_tagging_route(client)
     headers = {
-        "Authorization": f"Bearer {make_token()}",
+        **bearer(),
         "baggage": f"{ORDER_ID}={ORDER}",
     }
     assert client.get("/untagged", headers=headers).status_code == 200
@@ -94,10 +93,10 @@ def test_nothing_to_tag_is_ignored():
         assert current_tags() == {}
 
 
-def test_baggage_that_is_not_an_order_id_is_ignored(client, log_lines, make_token):
+def test_baggage_that_is_not_an_order_id_is_ignored(client, log_lines):
     add_tagging_route(client)
     headers = {
-        "Authorization": f"Bearer {make_token()}",
+        **bearer(),
         "baggage": f"{ORDER_ID}=%3Cscript%3E,other=1",
     }
     assert client.get("/untagged", headers=headers).status_code == 200

@@ -2,15 +2,21 @@
 
 Burn-rate alerts fire up to 24 minutes after the fault. Counting back from the alert instead of
 from the symptom would favour whatever was deployed last over the change that did it (research R3).
+
+Reading and judging are apart: find_onset and has_risen judge samples that were already read, so a
+saved bundle gives the same answer as the live lab. estimate_onset and rose_after_deploy read just
+what they need and judge it with the same code.
 """
 
 import asyncio
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from statistics import median
+from typing import NamedTuple
 
 from app.sources import Prometheus, SourceError
 from app.topology import DEFAULT_TOPOLOGY, TopologyConfig, journey_of, journey_services
@@ -66,6 +72,156 @@ class Rise:
     lasted_until: float
 
 
+class ServiceRed(NamedTuple):
+    """A service's own 5-minute 5xx ratio and p95 in seconds."""
+
+    errors: Samples
+    p95: Samples
+
+
+# --- Judging ---
+
+
+def find_onset(
+    sli: str | None,
+    sli_samples: Samples,
+    services: Iterable[ServiceRed],
+    starts_at: datetime,
+    config: OnsetConfig = DEFAULT_ONSET,
+) -> Onset:
+    """`t0`, from samples that may reach further back or on than what is judged."""
+    return (
+        _onset_from_sli(sli, sli_samples, starts_at, config)
+        or _onset_from_services(services, starts_at, config)
+        or Onset(starts_at, "alert_starts_at")
+    )
+
+
+def _onset_from_sli(
+    sli: str | None, samples: Samples, starts_at: datetime, config: OnsetConfig
+) -> Onset | None:
+    end = _whole_second(starts_at)
+    threshold = dict(config.burn_thresholds).get(sli)
+    if threshold is None:
+        return None
+    began_at = run_into(_within(samples, end - config.lookback, end), threshold, end, config)
+    return None if began_at is None else Onset(_moment(began_at), "sli_rate5m")
+
+
+def _onset_from_services(
+    services: Iterable[ServiceRed], starts_at: datetime, config: OnsetConfig
+) -> Onset | None:
+    end = _whole_second(starts_at)
+    latest = (end - config.bridge).timestamp()
+    rises = [r for red in services for r in _rises(red, end - config.lookback, end, config)]
+    leading = [r.began_at for r in rises if r.lasted_until >= latest]
+    return Onset(_moment(min(leading)), "service_red") if leading else None
+
+
+def has_risen(
+    red: ServiceRed,
+    deployed_at: datetime,
+    starts_at: datetime,
+    config: OnsetConfig = DEFAULT_ONSET,
+) -> bool:
+    """Whether the service's own errors or latency began to rise because of this deploy, in time.
+
+    Nothing after `starts_at` is judged: how much of it exists depends on when this runs.
+    """
+    deploy = _whole_second(deployed_at)
+    first, last = deploy - config.effect_before, deploy + config.effect_after
+    rises = _rises(red, *_deploy_range(deployed_at, starts_at, config), config)
+    return any(first.timestamp() <= rise.began_at <= last.timestamp() for rise in rises)
+
+
+def _deploy_range(
+    deployed_at: datetime, starts_at: datetime, config: OnsetConfig
+) -> tuple[datetime, datetime]:
+    """From a bridge before the effect can begin, to see a rise that was already going on; to a
+    bridge after it, to see the second sample of a rise that began at the very end."""
+    deploy = _whole_second(deployed_at)
+    until = min(deploy + config.effect_after + config.bridge, _whole_second(starts_at))
+    return deploy - config.effect_before - config.bridge, until
+
+
+def _rises(red: ServiceRed, start: datetime, end: datetime, config: OnsetConfig) -> list[Rise]:
+    """Every rise of the service's errors or p95 that began in [start, end]."""
+    errors, p95 = (_within(samples, start - config.baseline, end) for samples in red)
+    return find_rises(errors, start, config.error_floor, config.error_factor, config) + find_rises(
+        p95, start, config.p95_floor_s, config.p95_factor, config
+    )
+
+
+def _within(samples: Samples, start: datetime, end: datetime) -> Samples:
+    first, last = start.timestamp(), end.timestamp()
+    return [(ts, value) for ts, value in samples if first <= ts <= last]
+
+
+# --- Reading ---
+
+
+def sli_metric(sli: str) -> str:
+    return f"slo:{sli}:bad_ratio_rate5m"
+
+
+def sli_query(env: str, sli: str) -> str:
+    """Only for an SLI in burn_thresholds: never put an unknown name into a query."""
+    return f"{sli_metric(sli)}{{namespace={_quoted(env)}}}"
+
+
+def red_queries(env: str, service: str) -> tuple[str, str]:
+    """The service's 5-minute 5xx ratio and p95."""
+    # Kubernetes probes are left out: they outnumber the requests, which hides slow ones from the
+    # p95, and a new pod answers 503 to them until it is ready.
+    labels = f'namespace={_quoted(env)},service={_quoted(service)},route!="/healthz"'
+    name = "http_server_request_duration_seconds"
+    total = f"sum(rate({name}_count{{{labels}}}[5m]))"
+    failed = f'sum(rate({name}_count{{{labels},status=~"5.."}}[5m]))'
+    # "or": a service that never failed has no 5xx series, which is a ratio of 0 and not a hole.
+    errors = f"({failed} or 0 * {total}) / {total}"
+    p95 = f"histogram_quantile(0.95, sum by (le) (rate({name}_bucket{{{labels}}}[5m])))"
+    return errors, p95
+
+
+async def read_samples(
+    prometheus: Prometheus, promql: str, start: datetime, end: datetime, config: OnsetConfig
+) -> Samples:
+    """Raises SourceError if Prometheus gives no usable answer."""
+    series = await prometheus.query_range(promql, start, end, config.step)
+    # Each query selects one series. If there were more, the worst value at each time counts.
+    worst: dict[float, float] = {}
+    for ts, value in (sample for s in series for sample in s.samples):
+        worst[ts] = max(value, worst.get(ts, value))
+    return sorted(worst.items())
+
+
+async def _samples(
+    prometheus: Prometheus, promql: str, start: datetime, end: datetime, config: OnsetConfig
+) -> Samples:
+    """Empty if Prometheus gives no usable answer: the caller then falls back."""
+    try:
+        return await read_samples(prometheus, promql, start, end, config)
+    except SourceError as exc:
+        log.warning("onset signal not read: taken as no data", extra={"cause": str(exc)})
+        return []
+
+
+async def _service_red(
+    prometheus: Prometheus,
+    env: str,
+    service: str,
+    start: datetime,
+    end: datetime,
+    config: OnsetConfig,
+) -> ServiceRed:
+    """With the baseline before `start`."""
+    since = start - config.baseline
+    queries = red_queries(env, service)
+    return ServiceRed(
+        *await asyncio.gather(*(_samples(prometheus, q, since, end, config) for q in queries))
+    )
+
+
 async def estimate_onset(
     prometheus: Prometheus,
     env: str,
@@ -77,25 +233,20 @@ async def estimate_onset(
     """`t0`. A symptom older than the lookback gets the time of the first sample inside it."""
     end = _whole_second(starts_at)
     since = end - config.lookback
-    threshold = dict(config.burn_thresholds).get(sli)
-    if threshold is None:  # never put an unknown name into a query
-        log.warning("no burn threshold for this SLI: onset is not read from it")
+    samples: Samples = []
+    if sli in dict(config.burn_thresholds):
+        samples = await _samples(prometheus, sli_query(env, sli), since, end, config)
+        found = _onset_from_sli(sli, samples, starts_at, config)
+        if found is not None:
+            return found
     else:
-        promql = f"slo:{sli}:bad_ratio_rate5m{{namespace={_quoted(env)}}}"
-        samples = await _samples(prometheus, promql, since, end, config)
-        began_at = run_into(samples, threshold, end, config)
-        if began_at is not None:
-            return Onset(_moment(began_at), "sli_rate5m")
+        log.warning("no burn threshold for this SLI: onset is not read from it")
 
     services = journey_services(journey_of(sli), topology)
-    found = await asyncio.gather(
-        *(service_rises(prometheus, env, s, since, end, config) for s in services)
+    red = await asyncio.gather(
+        *(_service_red(prometheus, env, s, since, end, config) for s in services)
     )
-    latest = (end - config.bridge).timestamp()
-    leading = [r.began_at for rises in found for r in rises if r.lasted_until >= latest]
-    if leading:
-        return Onset(_moment(min(leading)), "service_red")
-    return Onset(starts_at, "alert_starts_at")
+    return find_onset(sli, samples, red, starts_at, config)
 
 
 async def rose_after_deploy(
@@ -106,46 +257,12 @@ async def rose_after_deploy(
     starts_at: datetime,
     config: OnsetConfig = DEFAULT_ONSET,
 ) -> bool:
-    """Whether the service's own errors or latency began to rise because of this deploy, in time.
-
-    Nothing after `starts_at` is read: how much of it exists depends on when this runs.
-    """
-    deploy = _whole_second(deployed_at)
-    first = deploy - config.effect_before
-    last = deploy + config.effect_after
-    # From a bridge earlier, to see a rise that was already going on; to a bridge later, to see
-    # the second sample of a rise that began at the very end.
-    until = min(last + config.bridge, _whole_second(starts_at))
-    rises = await service_rises(prometheus, env, service, first - config.bridge, until, config)
-    return any(first.timestamp() <= rise.began_at <= last.timestamp() for rise in rises)
+    start, end = _deploy_range(deployed_at, starts_at, config)
+    red = await _service_red(prometheus, env, service, start, end, config)
+    return has_risen(red, deployed_at, starts_at, config)
 
 
-async def service_rises(
-    prometheus: Prometheus,
-    env: str,
-    service: str,
-    start: datetime,
-    end: datetime,
-    config: OnsetConfig = DEFAULT_ONSET,
-) -> list[Rise]:
-    """Every rise of the service's 5-minute 5xx ratio or p95 that began in [start, end]."""
-    # Kubernetes probes are left out: they outnumber the requests, which hides slow ones from the
-    # p95, and a new pod answers 503 to them until it is ready.
-    labels = f'namespace={_quoted(env)},service={_quoted(service)},route!="/healthz"'
-    name = "http_server_request_duration_seconds"
-    total = f"sum(rate({name}_count{{{labels}}}[5m]))"
-    failed = f'sum(rate({name}_count{{{labels},status=~"5.."}}[5m]))'
-    # "or": a service that never failed has no 5xx series, which is a ratio of 0 and not a hole.
-    errors = f"({failed} or 0 * {total}) / {total}"
-    p95 = f"histogram_quantile(0.95, sum by (le) (rate({name}_bucket{{{labels}}}[5m])))"
-    since = start - config.baseline
-    error_samples, p95_samples = await asyncio.gather(
-        _samples(prometheus, errors, since, end, config),
-        _samples(prometheus, p95, since, end, config),
-    )
-    return find_rises(
-        error_samples, start, config.error_floor, config.error_factor, config
-    ) + find_rises(p95_samples, start, config.p95_floor_s, config.p95_factor, config)
+# --- Runs and rises ---
 
 
 def run_into(
@@ -225,22 +342,6 @@ def _lasted_until(samples: Samples, level: float, bridge: float) -> float:
         if value >= level:
             last = ts
     return last
-
-
-async def _samples(
-    prometheus: Prometheus, promql: str, start: datetime, end: datetime, config: OnsetConfig
-) -> Samples:
-    """Empty if Prometheus gives no usable answer: the caller then falls back."""
-    try:
-        series = await prometheus.query_range(promql, start, end, config.step)
-    except SourceError as exc:
-        log.warning("onset signal not read: taken as no data", extra={"cause": str(exc)})
-        return []
-    # Each query selects one series. If there were more, the worst value at each time counts.
-    worst: dict[float, float] = {}
-    for ts, value in (sample for s in series for sample in s.samples):
-        worst[ts] = max(value, worst.get(ts, value))
-    return sorted(worst.items())
 
 
 def _quoted(label_value: str) -> str:

@@ -75,7 +75,7 @@ def _route_template(scope: Scope) -> str:
     path = getattr(scope.get("route"), "path", None)
     if path is not None:
         return path
-    # Rejected before routing (for example by the JWT middleware): look the route up.
+    # Rejected before routing (for example by the token check): look the route up.
     return _match(getattr(scope.get("app"), "routes", []), scope) or "unmatched"
 
 
