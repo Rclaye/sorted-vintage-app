@@ -25,11 +25,6 @@ router = APIRouter()
 # Listings' refusals the buyer should see as they are (contracts/orders.openapi.yaml).
 _PASS_THROUGH = {(403, "own_listing"), (409, "not_available")}
 
-# DELIBERATE FAULT for the Failure Lab's second tuning run (T228), reverted by the next pull
-# request: dev is missing, so every dev checkout answers 500 before anything is stored or held.
-# The other environments are listed, so prod would keep working if this image ever got there.
-_CHECKOUT_LIMIT_CENTS = {"test": 500_000, "local": 500_000, "prod": 500_000}
-
 
 class CheckoutRequest(BaseModel):
     listing_id: uuid.UUID
@@ -54,8 +49,6 @@ def create_order(
     key = idempotency_key.strip()
     order_id = uuid.uuid4()
     tag_order(order_id)
-    limit_cents = _CHECKOUT_LIMIT_CENTS[settings.env]
-    log.debug("checkout limit read", extra={"limit_cents": limit_cents})
 
     earlier = store.claim_key(engine, buyer, key, order_id)
     if earlier is not None:
