@@ -71,7 +71,8 @@ def _notice(body: Any, where: str) -> Notice:
     return Notice(
         Alert(
             alert_name=safe_name(labels.get("alertname", "")),
-            env=safe_name(labels.get("namespace", "")),
+            # Argo CD's alerts are about dest_namespace; their namespace is Argo CD's own.
+            env=safe_name(labels.get("dest_namespace") or labels.get("namespace", "")),
             starts_at=starts_at,
             severity=safe_name(labels.get("severity", "")),
             journey=journey_of(slo) if slo else PLATFORM,

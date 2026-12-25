@@ -167,6 +167,17 @@ def test_an_alert_without_a_known_slo_is_about_the_platform(settings, lab, slo):
     assert not any("slo:" in q or "http_server" in q for q in queries)
 
 
+def test_an_argo_cd_alert_is_about_the_environment_the_app_is_deployed_to(settings, lab):
+    """Its namespace is Argo CD's own, where no service ever changes."""
+    lab.deploy(-3, "payments", BAD)
+    labels = {"slo": None, "namespace": "argocd", "dest_namespace": ENV}
+    with TestClient(build(settings, lab)) as client:
+        [verdict] = send(client, lab.alert("ArgoCDAppUnhealthy", labels=labels))
+        found = detail(client, verdict)
+    assert (found["env"], found["journey"]) == (ENV, "platform")
+    assert [c["service"] for c in found["candidates"]] == ["payments"]
+
+
 def test_a_platform_alert_needs_no_prometheus(settings, lab):
     lab.trouble = lambda r: 500 if r.url.host == "prometheus" else None
     with TestClient(build(settings, lab, history=False)) as client:
